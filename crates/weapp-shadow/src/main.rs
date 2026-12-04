@@ -255,7 +255,33 @@ fn strip_ansi(input: &str) -> String {
         }
         out.push(c);
     }
+    // Restore real visual progress for WebpackBar lines (which use colored full-block █ chars)
+    if out.contains("Webpack") && out.contains("█") {
+        if let Some(pct_start) = out.find('(') {
+            if let Some(pct_end) = out[pct_start..].find("%)") {
+                if let Ok(pct) = out[pct_start + 1..pct_start + pct_end].trim().parse::<usize>() {
+                    let bar_len = 20usize;
+                    let filled = ((pct * bar_len) / 100).min(bar_len);
+                    let real_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_len - filled));
+                    if let (Some(first_blk), Some(last_blk)) = (out.find('█'), out.rfind('█')) {
+                        let end_idx = last_blk + '█'.len_utf8();
+                        out.replace_range(first_blk..end_idx, &real_bar);
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+#[cfg(target_os = "windows")]
+fn parse_tasklist_mem_kb(csv_line: &str) -> f64 {
+    // CSV format: "image","pid","session","session#","12,345 K"
+    if let Some(last_col) = csv_line.rsplit(',').next() {
+        let digits: String = last_col.chars().filter(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<f64>().unwrap_or(0.0);
+    }
+    0.0
 }
 
 fn self_resource_usage() -> String {
@@ -272,6 +298,22 @@ fn self_resource_usage() -> String {
                 let cpu = parts[0];
                 let rss_kb: f64 = parts[1].parse().unwrap_or(0.0);
                 return format!("CPU {}% · 内存 {:.1} MB", cpu, rss_kb / 1024.0);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let filter = format!("PID eq {}", std::process::id());
+        if let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = txt.lines().find(|l| l.starts_with('"')) {
+                let kb = parse_tasklist_mem_kb(line);
+                if kb > 0.0 {
+                    return format!("内存 {:.1} MB", kb / 1024.0);
+                }
             }
         }
     }
@@ -307,6 +349,31 @@ fn wechat_ide_resource_usage() -> String {
                 return format!("CPU {:.1}% · {:.2} GB ({}进程)", total_cpu, mb / 1024.0, count);
             }
             return format!("CPU {:.1}% · {:.0} MB ({}进程)", total_cpu, mb, count);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq wechatdevtools.exe", "/FO", "CSV", "/NH"])
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut total_kb = 0.0f64;
+            let mut count = 0usize;
+            for line in txt.lines() {
+                if line.starts_with('"') && line.to_lowercase().contains("wechatdevtools") {
+                    total_kb += parse_tasklist_mem_kb(line);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return "未运行".to_string();
+            }
+            let mb = total_kb / 1024.0;
+            if mb >= 1024.0 {
+                return format!("{:.2} GB ({}进程)", mb / 1024.0, count);
+            }
+            return format!("{:.0} MB ({}进程)", mb, count);
         }
     }
     "监控中".to_string()

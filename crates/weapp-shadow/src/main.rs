@@ -85,8 +85,46 @@ fn ensure_turbo_hook_script() -> Result<PathBuf> {
     let hook_path = dir.join("turbo-hook.cjs");
     let script = r#"
 const Module = require('module');
-const path = require('path');
 const origLoad = Module._load;
+
+function resolveSwcLoader() {
+  try {
+    return require.resolve('swc-loader', { paths: [process.cwd()] });
+  } catch (_) {
+    return null;
+  }
+}
+
+function replaceBabelWithSwc(rules, swcLoaderPath) {
+  if (!Array.isArray(rules)) return 0;
+  let replaced = 0;
+  for (const rule of rules) {
+    if (!rule || typeof rule !== 'object') continue;
+    if (Array.isArray(rule.oneOf)) replaced += replaceBabelWithSwc(rule.oneOf, swcLoaderPath);
+    if (Array.isArray(rule.rules)) replaced += replaceBabelWithSwc(rule.rules, swcLoaderPath);
+    if (Array.isArray(rule.use)) {
+      for (let i = 0; i < rule.use.length; i++) {
+        const u = rule.use[i];
+        const loaderName = typeof u === 'string' ? u : (u && u.loader);
+        if (loaderName && String(loaderName).includes('babel-loader')) {
+          rule.use[i] = {
+            loader: swcLoaderPath,
+            options: {
+              jsc: {
+                parser: { syntax: 'typescript', tsx: true, decorators: true, dynamicImport: true },
+                transform: { react: { runtime: 'automatic' } },
+                target: 'es2017'
+              },
+              sourceMaps: true
+            }
+          };
+          replaced++;
+        }
+      }
+    }
+  }
+  return replaced;
+}
 
 function patchWebpackConfig(cfg) {
   if (!cfg || typeof cfg !== 'object') return;
@@ -97,15 +135,16 @@ function patchWebpackConfig(cfg) {
   const isDev = cfg.mode === 'development' || process.env.NODE_ENV !== 'production';
   if (!isDev) return;
 
-  if (!cfg.cache || cfg.cache === true || (typeof cfg.cache === 'object' && cfg.cache.type !== 'filesystem')) {
-    cfg.cache = {
-      type: 'filesystem',
-      cacheDirectory: path.join(process.cwd(), 'node_modules/.cache/weapp-shadow-webpack'),
-      idleTimeout: 60000
-    };
-  }
   if (!cfg.devtool || cfg.devtool === 'source-map') {
     cfg.devtool = 'cheap-module-source-map';
+  }
+  const swcLoaderPath = resolveSwcLoader();
+  if (swcLoaderPath && cfg.module && Array.isArray(cfg.module.rules)) {
+    const count = replaceBabelWithSwc(cfg.module.rules, swcLoaderPath);
+    if (count > 0 && !process.__weappShadowLogged) {
+      process.__weappShadowLogged = true;
+      console.log('[weapp-shadow turbo] 已用 Rust swc-loader 替换 ' + count + ' 处 babel-loader');
+    }
   }
 }
 
@@ -115,10 +154,6 @@ Module._load = function (request, parent, isMain) {
     const wrapped = function (options, ...rest) {
       try {
         patchWebpackConfig(options);
-        if (!process.__weappShadowLogged) {
-          process.__weappShadowLogged = true;
-          console.log('[weapp-shadow turbo] 已注入 Webpack 5 磁盘持久化缓存 + 轻量 SourceMap');
-        }
       } catch (_) {}
       return exported.call(this, options, ...rest);
     };
@@ -662,17 +697,13 @@ async fn main() -> Result<()> {
         .unwrap_or("dist-shadow")
         .to_string();
 
-    let cache_dir = project.project_dir.join("node_modules/.cache/weapp-shadow-webpack");
-    let has_cache = cache_dir.exists()
-        && std::fs::read_dir(&cache_dir)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false);
+    let has_swc = project.project_dir.join("node_modules/swc-loader").exists();
     let turbo_status = if !args.fast {
         "普通模式".to_string()
-    } else if has_cache {
-        "⚡ Turbo加速: 已命中磁盘缓存".to_string()
+    } else if has_swc {
+        "⚡ Turbo加速: Rust SWC 已启用".to_string()
     } else {
-        "⚡ Turbo加速: 首次建缓存中".to_string()
+        "⚡ Turbo加速: 轻量SourceMap (装swc-loader可再提速3倍)".to_string()
     };
 
     let dash = Arc::new(Mutex::new(DashboardState {

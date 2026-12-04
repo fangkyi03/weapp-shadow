@@ -698,6 +698,8 @@ async fn main() -> Result<()> {
         }
         if let Some(stderr) = child.stderr.take() {
             let d = Arc::clone(&dash);
+            let shadow_root_clone = shadow_dir.clone();
+            let open_flag = open_after_first_build;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -705,11 +707,26 @@ async fn main() -> Result<()> {
                     if clean.is_empty() {
                         continue;
                     }
-                    let mut st = d.lock();
-                    if st.build_lines.len() >= 2000 {
-                        st.build_lines.drain(0..500);
+                    let ready_hint = clean.contains("监听文件修改中")
+                        || clean.contains("compiled successfully")
+                        || clean.contains("Compiled successfully");
+                    let should_open = {
+                        let mut st = d.lock();
+                        if st.build_lines.len() >= 2000 {
+                            st.build_lines.drain(0..500);
+                        }
+                        st.build_lines.push(clean);
+                        if open_flag && ready_hint && !st.ide_opened {
+                            st.ide_opened = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_open {
+                        let sr = shadow_root_clone.clone();
+                        std::thread::spawn(move || open_in_wechat_devtools(&sr));
                     }
-                    st.build_lines.push(clean);
                 }
             });
         }

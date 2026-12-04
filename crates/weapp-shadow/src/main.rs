@@ -616,7 +616,6 @@ async fn main() -> Result<()> {
 
     let dash_watch = Arc::clone(&dash);
     let watch_task = tokio::spawn(async move {
-        let mut opened = false;
         while let Ok(diff) = rx.recv().await {
             let s = shadow.apply_batch(&diff);
             let synced_total = s.copied_files + s.removed_files;
@@ -628,12 +627,6 @@ async fn main() -> Result<()> {
                 st.last_sync_time = now_hms();
                 st.last_changed = diff.changed_files.clone();
                 st.last_removed = diff.removed_files.clone();
-                if open_after_first_build && !opened && shadow.shadow_miniprogram_dir.join("app.json").exists() {
-                    opened = true;
-                    st.ide_opened = true;
-                    drop(st);
-                    open_in_wechat_devtools(&shadow.shadow_root);
-                }
             }
         }
     });
@@ -673,8 +666,7 @@ async fn main() -> Result<()> {
                     }
                     let ready_hint = clean.contains("监听文件修改中")
                         || clean.contains("compiled successfully")
-                        || clean.contains("编译完成")
-                        || clean.contains("Watching");
+                        || clean.contains("Compiled successfully");
                     let should_open = {
                         let mut st = d.lock();
                         if st.build_lines.len() >= 2000 {

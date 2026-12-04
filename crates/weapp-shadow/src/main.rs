@@ -477,8 +477,17 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
 
     // Bottom scrollable build logs
     let log_height = chunks[1].height.saturating_sub(2) as usize;
+    let inner_width = chunks[1].width.saturating_sub(3).max(1) as usize;
     let total_lines = state.build_lines.len();
-    let max_scroll = total_lines.saturating_sub(log_height);
+    let visual_lines: usize = state
+        .build_lines
+        .iter()
+        .map(|l| {
+            let w = l.chars().count();
+            ((w.max(1) + inner_width - 1) / inner_width).max(1)
+        })
+        .sum();
+    let max_scroll = visual_lines.saturating_sub(log_height);
     if state.auto_follow {
         state.scroll_offset = max_scroll;
     } else if state.scroll_offset > max_scroll {

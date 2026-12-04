@@ -80,16 +80,22 @@ fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
 }
 
 fn ensure_turbo_hook_script() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("weapp-shadow-hooks");
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let dir = PathBuf::from(home).join(".weapp-shadow");
     std::fs::create_dir_all(&dir)?;
     let hook_path = dir.join("turbo-hook.cjs");
     let script = r#"
 const Module = require('module');
+const os = require('os');
+const path = require('path');
 const origLoad = Module._load;
 
 function resolveSwcLoader() {
+  const globalSwc = path.join(os.homedir(), '.weapp-shadow', 'swc', 'node_modules');
   try {
-    return require.resolve('swc-loader', { paths: [process.cwd()] });
+    return require.resolve('swc-loader', { paths: [process.cwd(), globalSwc] });
   } catch (_) {
     return null;
   }
@@ -697,13 +703,20 @@ async fn main() -> Result<()> {
         .unwrap_or("dist-shadow")
         .to_string();
 
-    let has_swc = project.project_dir.join("node_modules/swc-loader").exists();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let global_swc = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".weapp-shadow/swc/node_modules/swc-loader"))
+        .unwrap_or_default();
+    let has_swc = project.project_dir.join("node_modules/swc-loader").exists() || global_swc.exists();
     let turbo_status = if !args.fast {
         "普通模式".to_string()
     } else if has_swc {
-        "⚡ Turbo加速: Rust SWC 已启用".to_string()
+        format!("⚡ Turbo加速: Rust SWC ({}线程)", threads)
     } else {
-        "⚡ Turbo加速: 轻量SourceMap (装swc-loader可再提速3倍)".to_string()
+        format!("⚡ Turbo加速: 轻量SourceMap ({}线程)", threads)
     };
 
     let dash = Arc::new(Mutex::new(DashboardState {
@@ -762,9 +775,11 @@ async fn main() -> Result<()> {
         };
 
         if args.fast {
+            child_cmd.env("UV_THREADPOOL_SIZE", threads.to_string());
+            child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
             if let Ok(hook_path) = ensure_turbo_hook_script() {
                 let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
-                let require_flag = format!("--require \"{}\"", hook_path.display());
+                let require_flag = format!("--require {}", hook_path.display());
                 let new_opts = if existing.is_empty() {
                     require_flag
                 } else {

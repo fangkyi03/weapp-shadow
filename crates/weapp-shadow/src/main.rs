@@ -103,6 +103,20 @@ function resolveSwcLoader() {
   }
 }
 
+function makeSwcUse(swcLoaderPath) {
+  return {
+    loader: swcLoaderPath,
+    options: {
+      jsc: {
+        parser: { syntax: 'typescript', tsx: true, decorators: true, dynamicImport: true },
+        transform: { react: { runtime: 'automatic' } },
+        target: 'es2017'
+      },
+      sourceMaps: true
+    }
+  };
+}
+
 function replaceBabelWithSwc(rules, swcLoaderPath) {
   if (!Array.isArray(rules)) return 0;
   let replaced = 0;
@@ -110,25 +124,24 @@ function replaceBabelWithSwc(rules, swcLoaderPath) {
     if (!rule || typeof rule !== 'object') continue;
     if (Array.isArray(rule.oneOf)) replaced += replaceBabelWithSwc(rule.oneOf, swcLoaderPath);
     if (Array.isArray(rule.rules)) replaced += replaceBabelWithSwc(rule.rules, swcLoaderPath);
+    if (typeof rule.loader === 'string' && rule.loader.includes('babel-loader')) {
+      const swc = makeSwcUse(swcLoaderPath);
+      rule.loader = swc.loader;
+      rule.options = swc.options;
+      replaced++;
+    }
     if (Array.isArray(rule.use)) {
       for (let i = 0; i < rule.use.length; i++) {
         const u = rule.use[i];
         const loaderName = typeof u === 'string' ? u : (u && u.loader);
         if (loaderName && String(loaderName).includes('babel-loader')) {
-          rule.use[i] = {
-            loader: swcLoaderPath,
-            options: {
-              jsc: {
-                parser: { syntax: 'typescript', tsx: true, decorators: true, dynamicImport: true },
-                transform: { react: { runtime: 'automatic' } },
-                target: 'es2017'
-              },
-              sourceMaps: true
-            }
-          };
+          rule.use[i] = makeSwcUse(swcLoaderPath);
           replaced++;
         }
       }
+    } else if (rule.use && typeof rule.use === 'object' && typeof rule.use.loader === 'string' && rule.use.loader.includes('babel-loader')) {
+      rule.use = makeSwcUse(swcLoaderPath);
+      replaced++;
     }
   }
   return replaced;

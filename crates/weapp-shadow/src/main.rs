@@ -63,6 +63,8 @@ struct DashboardState {
     shadow_name: String,
     init_files: usize,
     turbo_status: String,
+    build_start: Option<std::time::Instant>,
+    first_compile_secs: Option<f64>,
     total_raw_events: usize,
     total_synced: usize,
     last_sync_ms: u64,
@@ -538,22 +540,26 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
         ));
     frame.render_widget(gauge, top_rows[1]);
 
+    let compile_text = match (state.first_compile_secs, state.build_start) {
+        (Some(secs), _) => format!("首次编译: {:.1}s", secs),
+        (None, Some(st)) => format!("编译中: {:.1}s", st.elapsed().as_secs_f64()),
+        _ => "监听模式".to_string(),
+    };
+    let hot_text = if state.last_sync_time.is_empty() {
+        "热更: 暂无".to_string()
+    } else {
+        format!("热更: {}ms ({})", state.last_sync_ms, state.last_sync_time)
+    };
+
     let ide_line = Line::from(vec![
         Span::styled(" 微信IDE: ", green),
         Span::styled(ide_usage.to_string(), bright),
-        Span::styled("  |  ", dim),
+        Span::styled(" | ", dim),
         Span::styled(state.turbo_status.clone(), bright),
-        Span::styled(
-            format!(
-                "  |  最近同步: {}",
-                if state.last_sync_time.is_empty() {
-                    "暂无"
-                } else {
-                    &state.last_sync_time
-                }
-            ),
-            dim,
-        ),
+        Span::styled(" | ", dim),
+        Span::styled(compile_text, bright),
+        Span::styled(" | ", dim),
+        Span::styled(hot_text, bright),
     ]);
     frame.render_widget(Paragraph::new(ide_line), top_rows[2]);
 
@@ -723,6 +729,8 @@ async fn main() -> Result<()> {
         shadow_name,
         init_files: stats.copied_files + stats.skipped_unchanged,
         turbo_status,
+        build_start: is_wrapper.then(std::time::Instant::now),
+        first_compile_secs: None,
         ide_opened: args.open && !is_wrapper,
         auto_follow: true,
         ..Default::default()
@@ -816,6 +824,11 @@ async fn main() -> Result<()> {
                             st.build_lines.drain(0..500);
                         }
                         st.build_lines.push(clean);
+                        if ready_hint && st.first_compile_secs.is_none() {
+                            if let Some(bs) = st.build_start {
+                                st.first_compile_secs = Some(bs.elapsed().as_secs_f64());
+                            }
+                        }
                         if open_flag && ready_hint && !st.ide_opened {
                             st.ide_opened = true;
                             true
@@ -850,6 +863,11 @@ async fn main() -> Result<()> {
                             st.build_lines.drain(0..500);
                         }
                         st.build_lines.push(clean);
+                        if ready_hint && st.first_compile_secs.is_none() {
+                            if let Some(bs) = st.build_start {
+                                st.first_compile_secs = Some(bs.elapsed().as_secs_f64());
+                            }
+                        }
                         if open_flag && ready_hint && !st.ide_opened {
                             st.ide_opened = true;
                             true

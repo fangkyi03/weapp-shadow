@@ -45,6 +45,10 @@ struct Args {
     #[arg(short = 'o', long, default_value_t = false)]
     open: bool,
 
+    /// 零风险 Turbo 加速模式（运行时自动注入 Webpack 5 磁盘持久化缓存 + 轻量 SourceMap）
+    #[arg(short = 'f', long, default_value_t = false)]
+    fast: bool,
+
     /// 显示底层详细调试日志
     #[arg(short, long, default_value_t = false)]
     verbose: bool,
@@ -72,6 +76,60 @@ struct DashboardState {
 
 fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
     Ok(canonical_project.join("dist-shadow"))
+}
+
+fn ensure_turbo_hook_script() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("weapp-shadow-hooks");
+    std::fs::create_dir_all(&dir)?;
+    let hook_path = dir.join("turbo-hook.cjs");
+    let script = r#"
+const Module = require('module');
+const path = require('path');
+const origLoad = Module._load;
+
+function patchWebpackConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  if (Array.isArray(cfg)) {
+    cfg.forEach(patchWebpackConfig);
+    return;
+  }
+  const isDev = cfg.mode === 'development' || process.env.NODE_ENV !== 'production';
+  if (!isDev) return;
+
+  if (!cfg.cache || cfg.cache === true || (typeof cfg.cache === 'object' && cfg.cache.type !== 'filesystem')) {
+    cfg.cache = {
+      type: 'filesystem',
+      cacheDirectory: path.join(process.cwd(), 'node_modules/.cache/weapp-shadow-webpack'),
+      idleTimeout: 60000
+    };
+  }
+  if (!cfg.devtool || cfg.devtool === 'source-map') {
+    cfg.devtool = 'cheap-module-source-map';
+  }
+}
+
+Module._load = function (request, parent, isMain) {
+  const exported = origLoad.apply(this, arguments);
+  if (request === 'webpack' && typeof exported === 'function' && !exported.__weappShadowPatched) {
+    const wrapped = function (options, ...rest) {
+      try {
+        patchWebpackConfig(options);
+        if (!process.__weappShadowLogged) {
+          process.__weappShadowLogged = true;
+          console.log('[weapp-shadow turbo] 已注入 Webpack 5 磁盘持久化缓存 + 轻量 SourceMap');
+        }
+      } catch (_) {}
+      return exported.call(this, options, ...rest);
+    };
+    Object.assign(wrapped, exported);
+    wrapped.__weappShadowPatched = true;
+    return wrapped;
+  }
+  return exported;
+};
+"#;
+    std::fs::write(&hook_path, script.trim_start())?;
+    Ok(hook_path)
 }
 
 fn wechat_devtools_data_dir() -> Result<PathBuf> {
@@ -654,6 +712,19 @@ async fn main() -> Result<()> {
             c.args(&cmd_args);
             c
         };
+
+        if args.fast {
+            if let Ok(hook_path) = ensure_turbo_hook_script() {
+                let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+                let require_flag = format!("--require \"{}\"", hook_path.display());
+                let new_opts = if existing.is_empty() {
+                    require_flag
+                } else {
+                    format!("{} {}", existing, require_flag)
+                };
+                child_cmd.env("NODE_OPTIONS", new_opts);
+            }
+        }
 
         let mut child = child_cmd
             .stdin(Stdio::null())

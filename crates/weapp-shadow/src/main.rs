@@ -172,6 +172,22 @@ fn open_in_wechat_devtools(shadow_root: &Path) {
     {
         let cli = "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
         if Path::new(cli).exists() {
+            // If WeChat DevTools is already running, quit it cleanly first
+            let is_running = Command::new("pgrep")
+                .args(["-f", "wechatwebdevtools.app"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if is_running {
+                let _ = Command::new("osascript")
+                    .args(["-e", r#"quit app "wechatwebdevtools""#])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                std::thread::sleep(Duration::from_millis(800));
+            }
             let _ = Command::new(cli)
                 .arg("open")
                 .arg("--project")
@@ -188,6 +204,12 @@ fn open_in_wechat_devtools(shadow_root: &Path) {
             r"C:\Program Files\Tencent\微信web开发者工具\cli.bat",
         ];
         if let Some(cli) = candidates.iter().find(|p| Path::new(p).exists()) {
+            let _ = Command::new("taskkill")
+                .args(["/IM", "wechatdevtools.exe", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            std::thread::sleep(Duration::from_millis(800));
             let _ = Command::new("cmd")
                 .arg("/C")
                 .arg(cli)

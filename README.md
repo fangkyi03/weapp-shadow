@@ -35,7 +35,15 @@
 
 ## 安装方式
 
-### 方式一：下载预编译包（推荐，无需装 Rust）
+### 🤖 给 AI 的一句话安装指令（推荐，直接发给 Cursor / Claude / Antigravity）
+
+```text
+请帮我安装 https://github.com/fangkyi03/weapp-shadow 的最新 Release（根据我当前的 macOS arm64/x64 或 Windows x64 系统自动下载对应预编译包，macOS 需移除隔离属性并加可执行权限，放入全局 PATH，验证 weapp-shadow --help 可用），然后把我当前小程序项目 package.json 里的 taro/uni-app 开发构建命令用 `weapp-shadow -c -o --debounce-ms 600` 包装起来。
+```
+
+---
+
+### 方式一：下载预编译包（无需装 Rust）
 
 前往 [GitHub Releases](https://github.com/fangkyi03/weapp-shadow/releases) 下载对应平台压缩包：
 

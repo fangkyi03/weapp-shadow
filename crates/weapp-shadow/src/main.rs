@@ -65,6 +65,7 @@ struct DashboardState {
     turbo_status: String,
     build_start: Option<std::time::Instant>,
     first_compile_secs: Option<f64>,
+    last_hot_compile: String,
     total_raw_events: usize,
     total_synced: usize,
     last_sync_ms: u64,
@@ -187,8 +188,18 @@ function patchWebpackConfig(cfg) {
     return;
   }
 
-  if (!cfg.devtool || cfg.devtool === 'source-map') {
-    cfg.devtool = 'cheap-module-source-map';
+  if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
+    cfg.devtool = 'cheap-source-map';
+  }
+  // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
+  cfg.performance = false;
+  if (cfg.mode === 'development') {
+    cfg.optimization = Object.assign({}, cfg.optimization || {}, {
+      usedExports: false,
+      sideEffects: false,
+      removeAvailableModules: false,
+      removeEmptyChunks: false
+    });
   }
   const swcLoaderPath = resolveSwcLoader();
   if (swcLoaderPath && cfg.module && Array.isArray(cfg.module.rules)) {
@@ -597,10 +608,12 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
         (None, Some(st)) => format!("编译中: {:.1}s", st.elapsed().as_secs_f64()),
         _ => "监听模式".to_string(),
     };
-    let hot_text = if state.last_sync_time.is_empty() {
-        "热更: 暂无".to_string()
+    let hot_text = if !state.last_hot_compile.is_empty() {
+        format!("热更: {}", state.last_hot_compile)
+    } else if !state.last_sync_time.is_empty() {
+        format!("同步: {}ms", state.last_sync_ms)
     } else {
-        format!("热更: {}ms ({})", state.last_sync_ms, state.last_sync_time)
+        "热更: 暂无".to_string()
     };
 
     let ide_line = Line::from(vec![
@@ -875,10 +888,21 @@ async fn main() -> Result<()> {
                         if st.build_lines.len() >= 2000 {
                             st.build_lines.drain(0..500);
                         }
+                        let hot_dur = if ready_hint {
+                            clean.find(" in ").map(|idx| clean[idx + 4..].trim().to_string())
+                        } else {
+                            None
+                        };
                         st.build_lines.push(clean);
-                        if ready_hint && st.first_compile_secs.is_none() {
-                            if let Some(bs) = st.build_start {
-                                st.first_compile_secs = Some(bs.elapsed().as_secs_f64());
+                        if ready_hint {
+                            if st.first_compile_secs.is_none() {
+                                if let Some(bs) = st.build_start {
+                                    st.first_compile_secs = Some(bs.elapsed().as_secs_f64());
+                                }
+                            } else if let Some(dur) = hot_dur {
+                                if !dur.is_empty() {
+                                    st.last_hot_compile = dur;
+                                }
                             }
                         }
                         if open_flag && ready_hint && !st.ide_opened {
@@ -914,10 +938,21 @@ async fn main() -> Result<()> {
                         if st.build_lines.len() >= 2000 {
                             st.build_lines.drain(0..500);
                         }
+                        let hot_dur = if ready_hint {
+                            clean.find(" in ").map(|idx| clean[idx + 4..].trim().to_string())
+                        } else {
+                            None
+                        };
                         st.build_lines.push(clean);
-                        if ready_hint && st.first_compile_secs.is_none() {
-                            if let Some(bs) = st.build_start {
-                                st.first_compile_secs = Some(bs.elapsed().as_secs_f64());
+                        if ready_hint {
+                            if st.first_compile_secs.is_none() {
+                                if let Some(bs) = st.build_start {
+                                    st.first_compile_secs = Some(bs.elapsed().as_secs_f64());
+                                }
+                            } else if let Some(dur) = hot_dur {
+                                if !dur.is_empty() {
+                                    st.last_hot_compile = dur;
+                                }
                             }
                         }
                         if open_flag && ready_hint && !st.ide_opened {

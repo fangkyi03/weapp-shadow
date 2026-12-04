@@ -58,7 +58,6 @@ struct Args {
 struct DashboardState {
     shadow_name: String,
     init_files: usize,
-    init_ms: u64,
     total_raw_events: usize,
     total_synced: usize,
     last_sync_ms: u64,
@@ -452,10 +451,25 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
         .end_symbol(Some("▼"));
     frame.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        " 鼠标滚轮 / ↑↓ 滚动日志 · G 回到底部跟随 · q / Ctrl+C 退出",
-        dim,
-    )));
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(" [滚轮/↑↓]", bright),
+        Span::styled(" 滚动  ", dim),
+        Span::styled("[b]", bright),
+        Span::styled(" 到底部  ", dim),
+        Span::styled("[f]", bright),
+        Span::styled(
+            if state.auto_follow { " 自动滚动:开  " } else { " 自动滚动:关  " },
+            if state.auto_follow { bright } else { dim },
+        ),
+        Span::styled("[t]", bright),
+        Span::styled(" 到顶部  ", dim),
+        Span::styled("[c]", bright),
+        Span::styled(" 清屏  ", dim),
+        Span::styled("[o]", bright),
+        Span::styled(" 打开IDE  ", dim),
+        Span::styled("[q/Ctrl+C]", bright),
+        Span::styled(" 退出", dim),
+    ]));
     frame.render_widget(footer, chunks[2]);
 }
 
@@ -514,7 +528,6 @@ async fn main() -> Result<()> {
     let dash = Arc::new(Mutex::new(DashboardState {
         shadow_name,
         init_files: stats.copied_files + stats.skipped_unchanged,
-        init_ms: stats.elapsed_ms,
         ide_opened: args.open && !is_wrapper,
         auto_follow: true,
         ..Default::default()
@@ -582,6 +595,8 @@ async fn main() -> Result<()> {
 
         if let Some(stdout) = child.stdout.take() {
             let d = Arc::clone(&dash);
+            let shadow_root_clone = shadow_dir.clone();
+            let open_flag = open_after_first_build;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -589,11 +604,27 @@ async fn main() -> Result<()> {
                     if clean.is_empty() {
                         continue;
                     }
-                    let mut st = d.lock();
-                    if st.build_lines.len() >= 2000 {
-                        st.build_lines.drain(0..500);
+                    let ready_hint = clean.contains("监听文件修改中")
+                        || clean.contains("compiled successfully")
+                        || clean.contains("编译完成")
+                        || clean.contains("Watching");
+                    let should_open = {
+                        let mut st = d.lock();
+                        if st.build_lines.len() >= 2000 {
+                            st.build_lines.drain(0..500);
+                        }
+                        st.build_lines.push(clean);
+                        if open_flag && ready_hint && !st.ide_opened {
+                            st.ide_opened = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_open {
+                        let sr = shadow_root_clone.clone();
+                        std::thread::spawn(move || open_in_wechat_devtools(&sr));
                     }
-                    st.build_lines.push(clean);
                 }
             });
         }
@@ -666,12 +697,25 @@ async fn main() -> Result<()> {
                         KeyCode::PageDown => {
                             st.scroll_offset = st.scroll_offset.saturating_add(10);
                         }
-                        KeyCode::Char('g') => {
+                        KeyCode::Char('g') | KeyCode::Char('t') | KeyCode::Home => {
                             st.auto_follow = false;
                             st.scroll_offset = 0;
                         }
-                        KeyCode::Char('G') => {
+                        KeyCode::Char('G') | KeyCode::Char('b') | KeyCode::End => {
                             st.auto_follow = true;
+                            st.scroll_offset = usize::MAX;
+                        }
+                        KeyCode::Char('f') => {
+                            st.auto_follow = !st.auto_follow;
+                        }
+                        KeyCode::Char('c') => {
+                            st.build_lines.clear();
+                            st.scroll_offset = 0;
+                        }
+                        KeyCode::Char('o') => {
+                            st.ide_opened = true;
+                            let sr = shadow_dir.clone();
+                            std::thread::spawn(move || open_in_wechat_devtools(&sr));
                         }
                         _ => {}
                     }

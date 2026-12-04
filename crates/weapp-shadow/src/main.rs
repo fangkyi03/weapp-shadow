@@ -213,6 +213,30 @@ fn now_hms() -> String {
     format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                while let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || c.is_control() && c != '\t' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn self_resource_usage() -> String {
     #[cfg(not(target_os = "windows"))]
     {
@@ -269,13 +293,10 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
         .split(inner_top);
 
     let info_line = Line::from(vec![
-        Span::styled(" 镜像目录: ", green),
+        Span::styled(" 镜像: ", green),
         Span::styled(format!("./{}", state.shadow_name), bright),
-        Span::styled(
-            format!("  ({} 文件 · {:.2}s)   ", state.init_files, state.init_ms as f64 / 1000.0),
-            dim,
-        ),
-        Span::styled("自身占用: ", green),
+        Span::styled(format!(" ({}文件)  ", state.init_files), dim),
+        Span::styled("占用: ", green),
         Span::styled(usage.to_string(), bright),
     ]);
     frame.render_widget(Paragraph::new(info_line), top_rows[0]);
@@ -515,11 +536,15 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    let clean = strip_ansi(&line).trim_end().to_string();
+                    if clean.is_empty() {
+                        continue;
+                    }
                     let mut st = d.lock();
                     if st.build_lines.len() >= 2000 {
                         st.build_lines.drain(0..500);
                     }
-                    st.build_lines.push(line);
+                    st.build_lines.push(clean);
                 }
             });
         }
@@ -528,11 +553,15 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    let clean = strip_ansi(&line).trim_end().to_string();
+                    if clean.is_empty() {
+                        continue;
+                    }
                     let mut st = d.lock();
                     if st.build_lines.len() >= 2000 {
                         st.build_lines.drain(0..500);
                     }
-                    st.build_lines.push(line);
+                    st.build_lines.push(clean);
                 }
             });
         }

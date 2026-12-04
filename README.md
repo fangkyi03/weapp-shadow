@@ -33,24 +33,56 @@ Taro / Webpack 每次热更新都会一次性重写 `dist/` 下成千上万个 `
 
 ## 安装方式
 
-### 方式一：下载预编译包（GitHub Releases）
-前往本仓库 **Releases** 页面下载对应平台压缩包，解压后放到系统 `PATH` 目录即可：
-- **macOS (Apple Silicon)**：`weapp-shadow-macos-arm64.tar.gz`
-- **macOS (Intel)**：`weapp-shadow-macos-x64.tar.gz`
-- **Windows (x64)**：`weapp-shadow-windows-x64.zip`
+### 方式一：下载预编译包（推荐，无需装 Rust）
+
+前往 [GitHub Releases](https://github.com/fangkyi03/weapp-shadow/releases) 下载对应平台压缩包：
+
+#### macOS（Apple Silicon M1/M2/M3/M4 & Intel）
+```bash
+# 1. 下载并解压（Apple Silicon 用 arm64，Intel 用 x64）
+tar -xzf weapp-shadow-macos-arm64.tar.gz
+
+# 2. 移除 macOS 隔离属性并安装到全局 PATH
+xattr -d com.apple.quarantine ./weapp-shadow 2>/dev/null || true
+chmod +x ./weapp-shadow
+sudo mv ./weapp-shadow /usr/local/bin/weapp-shadow
+# (Apple Silicon Homebrew 用户也可放到 /opt/homebrew/bin/weapp-shadow)
+
+# 3. 验证安装成功
+weapp-shadow --help
+```
+
+#### Windows（x64）
+1. 下载 `weapp-shadow-windows-x64.zip` 并解压，得到 `weapp-shadow.exe`。
+2. 建议放到固定目录，例如 `C:\Tools\weapp-shadow\weapp-shadow.exe`。
+3. 将 `C:\Tools\weapp-shadow` 加入系统环境变量 **Path**：
+   - 打开「系统属性 → 高级 → 环境变量 → 系统变量 → Path → 编辑 → 新建」，填入 `C:\Tools\weapp-shadow` 并保存。
+4. 重新打开 **Windows Terminal / PowerShell / CMD**，运行验证：
+   ```powershell
+   weapp-shadow --help
+   ```
+
+---
 
 ### 方式二：源码编译安装（需要 Rust 工具链）
+
 ```bash
 git clone https://github.com/fangkyi03/weapp-shadow.git
 cd weapp-shadow
 cargo build --release --bin weapp-shadow
-
-# macOS 安装到全局 PATH（Apple Silicon 建议重新签名）
-rm -f ~/.cargo/bin/weapp-shadow
-cp target/release/weapp-shadow ~/.cargo/bin/weapp-shadow
-codesign --force --sign - ~/.cargo/bin/weapp-shadow
-ln -sf ~/.cargo/bin/weapp-shadow /opt/homebrew/bin/weapp-shadow
 ```
+
+- **macOS**：
+  ```bash
+  rm -f ~/.cargo/bin/weapp-shadow
+  cp target/release/weapp-shadow ~/.cargo/bin/weapp-shadow
+  codesign --force --sign - ~/.cargo/bin/weapp-shadow
+  ln -sf ~/.cargo/bin/weapp-shadow /opt/homebrew/bin/weapp-shadow
+  ```
+- **Windows (PowerShell)**：
+  ```powershell
+  Copy-Item target\release\weapp-shadow.exe "$env:USERPROFILE\.cargo\bin\weapp-shadow.exe" -Force
+  ```
 
 ---
 
@@ -98,6 +130,22 @@ weapp-shadow -c
 | `--print-path-only` | - | `false` | 仅打印目标项目对应的 `dist-shadow` 绝对路径并退出，适合脚本集成 |
 | `--verbose` | `-v` | `false` | 开启底层详细调试日志 |
 | `--help` | `-h` | - | 查看帮助信息 |
+
+---
+
+## 交互式 TUI 快捷键
+
+运行时进入全屏绿色交互式监控面板（上方固定显示自身与微信 IDE 实时占用、降噪率与最近更新文件，下方实时滚动构建日志）：
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `鼠标滚轮` / `↑` `↓` / `j` `k` | 上下滚动查看构建日志 |
+| `b` / `G` / `End` | 一键滑到日志最底部并恢复自动跟随 |
+| `f` | 切换「自动滚动到底部」开 / 关 |
+| `t` / `g` / `Home` | 一键回到日志顶部 |
+| `c` | 清空当前屏幕构建日志 |
+| `o` | 手动重启并拉起微信开发者工具打开 `./dist-shadow` |
+| `q` / `Ctrl+C` | 干净退出并同时结束 `taro build` 与 Rust 监听进程 |
 
 ---
 

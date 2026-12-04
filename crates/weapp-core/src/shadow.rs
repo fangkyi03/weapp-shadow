@@ -27,11 +27,8 @@ impl ShadowSync {
     pub fn init(project: &MiniProgramProject, shadow_root: impl AsRef<Path>, clean_first: bool) -> Result<(Self, ShadowSyncStats)> {
         let start = Instant::now();
         let shadow_root = shadow_root.as_ref().to_path_buf();
-        let rel_mp = project
-            .miniprogram_dir
-            .strip_prefix(&project.project_dir)
-            .unwrap_or_else(|_| Path::new("dist"));
-        let shadow_miniprogram_dir = shadow_root.join(rel_mp);
+        // Flat structure: mirror dist/* directly into dist-shadow/ (matches opening dist/ directly)
+        let shadow_miniprogram_dir = shadow_root.clone();
 
         if clean_first && shadow_miniprogram_dir.exists() {
             let _ = fs::remove_dir_all(&shadow_miniprogram_dir);
@@ -40,16 +37,27 @@ impl ShadowSync {
         fs::create_dir_all(&shadow_miniprogram_dir)
             .with_context(|| format!("Failed to create shadow dir {:?}", shadow_miniprogram_dir))?;
 
-        // If parent directory is itself a git repo (monorepo), auto-add shadow dir to its .gitignore
+        // If parent directory is itself a git repo, auto-add shadow dir to its .gitignore
         ensure_parent_gitignore(&shadow_root);
 
-        // Sync project.config.json and project.private.config.json
-        for cfg_name in ["project.config.json", "project.private.config.json"] {
-            let src = project.project_dir.join(cfg_name);
-            let dst = shadow_root.join(cfg_name);
-            if src.exists() {
-                copy_if_changed(&src, &dst)?;
+        // Sync project.config.json (with miniprogramRoot set to "./") and project.private.config.json
+        let src_cfg = project.project_dir.join("project.config.json");
+        if src_cfg.exists() {
+            if let Ok(raw) = fs::read_to_string(&src_cfg) {
+                if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(obj) = json.as_object_mut() {
+                        obj.insert("miniprogramRoot".to_string(), serde_json::Value::String("./".to_string()));
+                        obj.remove("srcMiniprogramRoot");
+                    }
+                    if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                        let _ = fs::write(shadow_root.join("project.config.json"), pretty);
+                    }
+                }
             }
+        }
+        let src_priv = project.project_dir.join("project.private.config.json");
+        if src_priv.exists() {
+            let _ = copy_if_changed(&src_priv, &shadow_root.join("project.private.config.json"));
         }
         // Auto-optimize dist-shadow/project.private.config.json for lag-free WeChat DevTools
         ensure_optimized_private_config(&shadow_root);
@@ -193,7 +201,7 @@ fn ensure_optimized_private_config(shadow_root: &Path) {
             ("minifyWXML", false),
             ("checkSiteMap", false),
             ("autoAudits", false),
-            ("compileHotReLoad", true),
+            ("compileHotReLoad", false),
             ("ignoreDevUnusedFiles", true),
         ] {
             obj.entry(k).or_insert(serde_json::Value::Bool(v));

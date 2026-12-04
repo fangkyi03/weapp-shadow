@@ -117,34 +117,67 @@ function makeSwcUse(swcLoaderPath) {
   };
 }
 
+function enableBabelCache(u) {
+  if (typeof u === 'string') {
+    return { loader: u, options: { cacheDirectory: true, cacheCompression: false } };
+  }
+  if (u && typeof u === 'object') {
+    u.options = Object.assign({}, u.options || {}, {
+      cacheDirectory: true,
+      cacheCompression: false
+    });
+    return u;
+  }
+  return u;
+}
+
 function replaceBabelWithSwc(rules, swcLoaderPath) {
   if (!Array.isArray(rules)) return 0;
-  let replaced = 0;
+  let patched = 0;
+  const extraRules = [];
+
   for (const rule of rules) {
     if (!rule || typeof rule !== 'object') continue;
-    if (Array.isArray(rule.oneOf)) replaced += replaceBabelWithSwc(rule.oneOf, swcLoaderPath);
-    if (Array.isArray(rule.rules)) replaced += replaceBabelWithSwc(rule.rules, swcLoaderPath);
+    if (Array.isArray(rule.oneOf)) patched += replaceBabelWithSwc(rule.oneOf, swcLoaderPath);
+    if (Array.isArray(rule.rules)) patched += replaceBabelWithSwc(rule.rules, swcLoaderPath);
+
+    // 1. Enable babel-loader's own safe per-file disk cache (never breaks Taro base.wxml)
     if (typeof rule.loader === 'string' && rule.loader.includes('babel-loader')) {
-      const swc = makeSwcUse(swcLoaderPath);
-      rule.loader = swc.loader;
-      rule.options = swc.options;
-      replaced++;
+      rule.options = Object.assign({}, rule.options || {}, {
+        cacheDirectory: true,
+        cacheCompression: false
+      });
+      patched++;
     }
     if (Array.isArray(rule.use)) {
+      let hasBabel = false;
       for (let i = 0; i < rule.use.length; i++) {
         const u = rule.use[i];
         const loaderName = typeof u === 'string' ? u : (u && u.loader);
         if (loaderName && String(loaderName).includes('babel-loader')) {
-          rule.use[i] = makeSwcUse(swcLoaderPath);
-          replaced++;
+          rule.use[i] = enableBabelCache(u);
+          hasBabel = true;
+          patched++;
         }
       }
+      // 2. For third-party node_modules (excluding biz-micro-services-ui), offload JS/TS to Rust swc-loader
+      if (hasBabel && swcLoaderPath && rule.test && String(rule.test).includes('sx')) {
+        extraRules.push({
+          test: /\.[tj]sx?$/i,
+          include: (fp) => /[\\/]node_modules[\\/]/.test(fp) && !fp.includes('biz-micro-services-ui') && !fp.includes('@taroify'),
+          use: [makeSwcUse(swcLoaderPath)]
+        });
+      }
     } else if (rule.use && typeof rule.use === 'object' && typeof rule.use.loader === 'string' && rule.use.loader.includes('babel-loader')) {
-      rule.use = makeSwcUse(swcLoaderPath);
-      replaced++;
+      rule.use = enableBabelCache(rule.use);
+      patched++;
     }
   }
-  return replaced;
+
+  for (const er of extraRules) {
+    rules.unshift(er);
+  }
+  return patched;
 }
 
 function patchWebpackConfig(cfg) {
@@ -153,8 +186,6 @@ function patchWebpackConfig(cfg) {
     cfg.forEach(patchWebpackConfig);
     return;
   }
-  const isDev = cfg.mode === 'development' || process.env.NODE_ENV !== 'production';
-  if (!isDev) return;
 
   if (!cfg.devtool || cfg.devtool === 'source-map') {
     cfg.devtool = 'cheap-module-source-map';
@@ -171,7 +202,10 @@ function patchWebpackConfig(cfg) {
 
 Module._load = function (request, parent, isMain) {
   const exported = origLoad.apply(this, arguments);
-  if (request === 'webpack' && typeof exported === 'function' && !exported.__weappShadowPatched) {
+  if (request === 'webpack' && typeof exported === 'function') {
+    if (exported.__weappShadowProxy) {
+      return exported.__weappShadowProxy;
+    }
     const proxy = new Proxy(exported, {
       apply(target, thisArg, argArray) {
         try {
@@ -183,7 +217,7 @@ Module._load = function (request, parent, isMain) {
       }
     });
     try {
-      Object.defineProperty(exported, '__weappShadowPatched', { value: true });
+      Object.defineProperty(exported, '__weappShadowProxy', { value: proxy });
     } catch (_) {}
     return proxy;
   }

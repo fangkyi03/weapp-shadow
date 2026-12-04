@@ -1,14 +1,19 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 use weapp_core::{MiniProgramProject, ShadowSync, WatcherConfig, WatcherHandle};
 
 const GREEN: &str = "\x1b[32m";
-const CYAN: &str = "\x1b[36m";
-const DIM: &str = "\x1b[2m";
+const BRIGHT_GREEN: &str = "\x1b[92m";
+const DIM_GREEN: &str = "\x1b[2;32m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 
@@ -43,6 +48,25 @@ struct Args {
     rest: Vec<String>,
 }
 
+#[derive(Default)]
+struct DashboardState {
+    shadow_name: String,
+    init_files: usize,
+    init_ms: u64,
+    total_raw_events: usize,
+    total_synced: usize,
+    last_sync_ms: u64,
+    last_sync_time: String,
+    last_changed: Vec<String>,
+    last_removed: Vec<String>,
+    ide_opened: bool,
+    build_lines: VecDeque<String>,
+}
+
+fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
+    Ok(canonical_project.join("dist-shadow"))
+}
+
 fn wechat_devtools_data_dir() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -74,10 +98,7 @@ fn clean_wechat_devtools_cache() -> Result<u64> {
         return Ok(0);
     }
 
-    let mut targets: Vec<PathBuf> = vec![
-        base.join("Cache"),
-        base.join("Crashpad/completed"),
-    ];
+    let mut targets: Vec<PathBuf> = vec![base.join("Cache"), base.join("Crashpad/completed")];
 
     if let Ok(entries) = std::fs::read_dir(&base) {
         for entry in entries.flatten() {
@@ -138,10 +159,6 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
-fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
-    Ok(canonical_project.join("dist-shadow"))
-}
-
 fn open_in_wechat_devtools(shadow_root: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -181,7 +198,6 @@ fn now_hms() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    // UTC+8 local display
     let local = (secs + 8 * 3600) % 86400;
     let h = local / 3600;
     let m = (local % 3600) / 60;
@@ -215,6 +231,87 @@ fn render_bar(pct: f64) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
+fn draw_dashboard(state: &DashboardState) {
+    let blocked = state.total_raw_events.saturating_sub(state.total_synced);
+    let pct = if state.total_raw_events > 0 {
+        (blocked as f64 / state.total_raw_events as f64) * 100.0
+    } else {
+        100.0
+    };
+    let bar = render_bar(pct);
+    let usage = self_resource_usage();
+
+    let mut out = std::io::stdout().lock();
+    // Clear screen & move cursor to top-left
+    let _ = write!(out, "\x1b[2J\x1b[H");
+    let _ = writeln!(
+        out,
+        "\n  {GREEN}╭─ {BRIGHT_GREEN}{BOLD}⚡ WeApp Shadow 实时监控{RESET}{GREEN} ─────────────────── {} ─╮{RESET}",
+        now_hms()
+    );
+    let _ = writeln!(
+        out,
+        "  {GREEN}│{RESET}  镜像目录: {BRIGHT_GREEN}./{}{RESET}  {DIM_GREEN}(初始 {} 文件 · {:.2}s){RESET}",
+        state.shadow_name,
+        state.init_files,
+        state.init_ms as f64 / 1000.0
+    );
+    let _ = writeln!(
+        out,
+        "  {GREEN}│{RESET}  自身占用: {BRIGHT_GREEN}{}{RESET}",
+        usage
+    );
+    let _ = writeln!(
+        out,
+        "  {GREEN}│{RESET}  降噪效果: {BRIGHT_GREEN}{}{RESET} {GREEN}{BOLD}{:.1}%{RESET}  {DIM_GREEN}(累计拦截 {} / 同步 {} · 最近 {}ms){RESET}",
+        bar, pct, blocked, state.total_synced, state.last_sync_ms
+    );
+    let _ = writeln!(
+        out,
+        "  {GREEN}│{RESET}  IDE 状态: {BRIGHT_GREEN}{}{RESET}",
+        if state.ide_opened {
+            "已自动拉起微信开发者工具"
+        } else {
+            "等待首次编译完成后自动拉起..."
+        }
+    );
+    let _ = writeln!(out, "  {GREEN}├─ 最近更新内容 ({}) ───────────────────────────────────{RESET}",
+        if state.last_sync_time.is_empty() { "暂无" } else { &state.last_sync_time }
+    );
+    if state.last_changed.is_empty() && state.last_removed.is_empty() {
+        let _ = writeln!(out, "  {GREEN}│{RESET}    {DIM_GREEN}等待文件变动...{RESET}");
+    } else {
+        let mut shown = 0usize;
+        for f in &state.last_changed {
+            if shown >= 5 {
+                break;
+            }
+            let _ = writeln!(out, "  {GREEN}│{RESET}    {BRIGHT_GREEN}✎ {}{RESET}", f);
+            shown += 1;
+        }
+        for f in &state.last_removed {
+            if shown >= 5 {
+                break;
+            }
+            let _ = writeln!(out, "  {GREEN}│{RESET}    {GREEN}✕ {}{RESET}", f);
+            shown += 1;
+        }
+        let total = state.last_changed.len() + state.last_removed.len();
+        if total > shown {
+            let _ = writeln!(out, "  {GREEN}│{RESET}    {DIM_GREEN}... 其余 {} 个文件{RESET}", total - shown);
+        }
+    }
+    if !state.build_lines.is_empty() {
+        let _ = writeln!(out, "  {GREEN}├─ 构建输出 ──────────────────────────────────────────────{RESET}");
+        for line in &state.build_lines {
+            let _ = writeln!(out, "  {GREEN}│{RESET}    {DIM_GREEN}{}{RESET}", line);
+        }
+    }
+    let _ = writeln!(out, "  {GREEN}╰─────────────────────────────────────────────────────────╯{RESET}");
+    let _ = writeln!(out, "  {DIM_GREEN}● 每秒实时刷新中 · 按 Ctrl+C 退出{RESET}");
+    let _ = out.flush();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -228,7 +325,7 @@ async fn main() -> Result<()> {
     if args.clean_ide_cache {
         let freed = clean_wechat_devtools_cache()?;
         println!(
-            "  {GREEN}✓{RESET} 已清理微信开发者工具缓存与日志 {DIM}(释放 {:.1} MB，保留登录态与基础库){RESET}",
+            "  {BRIGHT_GREEN}✓{RESET} {GREEN}已清理微信开发者工具缓存与日志 (释放 {:.1} MB){RESET}",
             freed as f64 / (1024.0 * 1024.0)
         );
         if args.rest.is_empty() {
@@ -237,10 +334,9 @@ async fn main() -> Result<()> {
     }
 
     if args.rest.is_empty() {
-        bail!("请传入项目路径或要执行的构建命令（或使用 --clean-ide-cache 清理缓存）");
+        bail!("请传入项目路径或要执行的构建命令（或使用 -c 清理缓存）");
     }
 
-    // Mode detection: if single arg is an existing directory -> standalone mode; else -> command wrapper mode
     let (project_path, wrapped_cmd): (PathBuf, Option<(String, Vec<String>)>) =
         if args.rest.len() == 1 && Path::new(&args.rest[0]).is_dir() {
             (PathBuf::from(&args.rest[0]), None)
@@ -260,27 +356,26 @@ async fn main() -> Result<()> {
     }
 
     let is_wrapper = wrapped_cmd.is_some();
-    // Always clean previous shadow dist on startup; in wrapper mode wait for wrapped build to emit fresh files
     let (shadow, stats) = ShadowSync::init(&project, &shadow_dir, true)?;
     let shadow_name = shadow
         .shadow_root
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("shadow");
+        .unwrap_or("dist-shadow")
+        .to_string();
 
-    println!(
-        "  {GREEN}{BOLD}⚡ WeApp Shadow{RESET}  {CYAN}./{}{RESET}  {DIM}(已清理旧产物, {} 文件就绪, {:.2}s){RESET}",
+    let dash = Arc::new(Mutex::new(DashboardState {
         shadow_name,
-        stats.copied_files + stats.skipped_unchanged,
-        stats.elapsed_ms as f64 / 1000.0
-    );
+        init_files: stats.copied_files + stats.skipped_unchanged,
+        init_ms: stats.elapsed_ms,
+        ide_opened: args.open && !is_wrapper,
+        ..Default::default()
+    }));
 
-    // In standalone mode, open immediately; in wrapper mode, wait until first build syncs app.json
     if args.open && !is_wrapper {
         open_in_wechat_devtools(&shadow.shadow_root);
     }
 
-    // Ensure dist/ exists before starting watcher (in case user deleted dist/ before npm run dev)
     if !project.miniprogram_dir.exists() {
         std::fs::create_dir_all(&project.miniprogram_dir)?;
     }
@@ -291,54 +386,38 @@ async fn main() -> Result<()> {
     let mut rx = watcher.tx.subscribe();
     let open_after_first_build = args.open && is_wrapper;
 
+    let dash_watch = Arc::clone(&dash);
     let watch_task = tokio::spawn(async move {
         let mut opened = false;
         while let Ok(diff) = rx.recv().await {
             let s = shadow.apply_batch(&diff);
             let synced_total = s.copied_files + s.removed_files;
             if synced_total > 0 {
-                let blocked = diff.raw_events.saturating_sub(synced_total);
-                let pct = if diff.raw_events > 0 {
-                    (blocked as f64 / diff.raw_events as f64) * 100.0
-                } else {
-                    0.0
-                };
-                let bar = render_bar(pct);
-                let usage = self_resource_usage();
-                println!();
-                println!("  {DIM}╭─{RESET} {GREEN}{BOLD}⚡ WeApp Shadow 增量同步{RESET} {DIM}──────────────────── {} ─╮{RESET}", now_hms());
-                println!(
-                    "  {DIM}│{RESET}  降噪率: {GREEN}{}{RESET} {BOLD}{:.1}%{RESET}  {DIM}(拦截 {} / 同步 {} · {}ms){RESET}",
-                    bar, pct, blocked, synced_total, s.elapsed_ms
-                );
-                println!("  {DIM}│{RESET}  自身占用: {CYAN}{}{RESET}", usage);
-                println!("  {DIM}│{RESET}  更新内容:");
-                let mut shown = 0usize;
-                for f in &diff.changed_files {
-                    if shown >= 5 {
-                        break;
-                    }
-                    println!("  {DIM}│{RESET}    {GREEN}✎{RESET} {}", f);
-                    shown += 1;
-                }
-                for f in &diff.removed_files {
-                    if shown >= 5 {
-                        break;
-                    }
-                    println!("  {DIM}│{RESET}    \x1b[31m✕\x1b[0m {}", f);
-                    shown += 1;
-                }
-                let total_listed = diff.changed_files.len() + diff.removed_files.len();
-                if total_listed > shown {
-                    println!("  {DIM}│    ... 其余 {} 个文件{RESET}", total_listed - shown);
-                }
-                println!("  {DIM}╰──────────────────────────────────────────────────────────╯{RESET}");
+                let mut st = dash_watch.lock();
+                st.total_raw_events += diff.raw_events;
+                st.total_synced += synced_total;
+                st.last_sync_ms = s.elapsed_ms;
+                st.last_sync_time = now_hms();
+                st.last_changed = diff.changed_files.clone();
+                st.last_removed = diff.removed_files.clone();
                 if open_after_first_build && !opened && shadow.shadow_miniprogram_dir.join("app.json").exists() {
                     opened = true;
-                    println!("  {GREEN}➜{RESET} 首次编译已完成，正在自动拉起微信开发者工具...");
+                    st.ide_opened = true;
+                    drop(st);
                     open_in_wechat_devtools(&shadow.shadow_root);
                 }
             }
+        }
+    });
+
+    // Periodic 1s clear-screen refresh
+    let dash_ui = Arc::clone(&dash);
+    let ui_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            ticker.tick().await;
+            let st = dash_ui.lock();
+            draw_dashboard(&st);
         }
     });
 
@@ -358,34 +437,66 @@ async fn main() -> Result<()> {
 
         let mut child = child_cmd
             .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("Failed to launch wrapped command: {}", program))?;
+
+        if let Some(stdout) = child.stdout.take() {
+            let d = Arc::clone(&dash);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let clean = line.trim().to_string();
+                    if !clean.is_empty() {
+                        let mut st = d.lock();
+                        if st.build_lines.len() >= 6 {
+                            st.build_lines.pop_front();
+                        }
+                        st.build_lines.push_back(clean);
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let d = Arc::clone(&dash);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let clean = line.trim().to_string();
+                    if !clean.is_empty() {
+                        let mut st = d.lock();
+                        if st.build_lines.len() >= 6 {
+                            st.build_lines.pop_front();
+                        }
+                        st.build_lines.push_back(clean);
+                    }
+                }
+            });
+        }
 
         let status = tokio::select! {
             res = child.wait() => res?,
             _ = tokio::signal::ctrl_c() => {
                 let _ = child.kill().await;
-                println!("\n  {DIM}已停止构建与监听。{RESET}\n");
+                ui_task.abort();
                 watch_task.abort();
+                println!("\n  {GREEN}已停止构建与监听。{RESET}\n");
                 return Ok(());
             }
         };
 
+        ui_task.abort();
         watch_task.abort();
         if !status.success() {
             bail!("Wrapped command exited with status: {}", status);
         }
     } else {
-        println!();
-        println!("  {GREEN}●{RESET} 监听中... 请在微信开发者工具打开上方 IDE 路径 {DIM}(Ctrl+C 退出){RESET}");
-        println!();
-
         tokio::select! {
             _ = watch_task => {}
             _ = tokio::signal::ctrl_c() => {
-                println!("\n  {DIM}已停止监听。{RESET}\n");
+                ui_task.abort();
+                println!("\n  {GREEN}已停止监听。{RESET}\n");
             }
         }
     }

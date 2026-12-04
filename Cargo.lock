@@ -852,6 +852,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "parking_lot",
  "tokio",
  "tracing",
  "tracing-subscriber",

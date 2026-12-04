@@ -257,7 +257,41 @@ fn self_resource_usage() -> String {
     "轻量运行中".to_string()
 }
 
-fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &str) {
+fn wechat_ide_resource_usage() -> String {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-eo", "%cpu=,rss=,comm="])
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut total_cpu = 0.0f64;
+            let mut total_rss_kb = 0.0f64;
+            let mut count = 0usize;
+            for line in txt.lines() {
+                if line.contains("wechatwebdevtools") {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        total_cpu += parts[0].parse::<f64>().unwrap_or(0.0);
+                        total_rss_kb += parts[1].parse::<f64>().unwrap_or(0.0);
+                        count += 1;
+                    }
+                }
+            }
+            if count == 0 {
+                return "未运行".to_string();
+            }
+            let mb = total_rss_kb / 1024.0;
+            if mb >= 1024.0 {
+                return format!("CPU {:.1}% · {:.2} GB ({}进程)", total_cpu, mb / 1024.0, count);
+            }
+            return format!("CPU {:.1}% · {:.0} MB ({}进程)", total_cpu, mb, count);
+        }
+    }
+    "监控中".to_string()
+}
+
+fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &str, ide_usage: &str) {
     let green = Style::default().fg(Color::Green);
     let bright = Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(Color::DarkGray);
@@ -317,18 +351,11 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
     frame.render_widget(gauge, top_rows[1]);
 
     let ide_line = Line::from(vec![
-        Span::styled(" IDE 状态: ", green),
-        Span::styled(
-            if state.ide_opened {
-                "已自动拉起微信开发者工具"
-            } else {
-                "等待首次编译完成后自动拉起..."
-            },
-            bright,
-        ),
+        Span::styled(" 微信IDE: ", green),
+        Span::styled(ide_usage.to_string(), bright),
         Span::styled(
             format!(
-                "   最近同步: {}",
+                "  |  最近同步: {}",
                 if state.last_sync_time.is_empty() {
                     "暂无"
                 } else {
@@ -579,16 +606,18 @@ async fn main() -> Result<()> {
 
     let mut last_usage_check = std::time::Instant::now() - Duration::from_secs(2);
     let mut cached_usage = self_resource_usage();
+    let mut cached_ide_usage = wechat_ide_resource_usage();
 
     loop {
         if last_usage_check.elapsed() >= Duration::from_secs(1) {
             cached_usage = self_resource_usage();
+            cached_ide_usage = wechat_ide_resource_usage();
             last_usage_check = std::time::Instant::now();
         }
 
         {
             let mut st = dash.lock();
-            terminal.draw(|f| render_tui(f, &mut st, &cached_usage))?;
+            terminal.draw(|f| render_tui(f, &mut st, &cached_usage, &cached_ide_usage))?;
         }
 
         if event::poll(Duration::from_millis(80))? {

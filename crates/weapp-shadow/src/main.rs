@@ -1,8 +1,20 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
 use parking_lot::Mutex;
-use std::collections::VecDeque;
-use std::io::Write;
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Gauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
+    Terminal,
+};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -10,12 +22,6 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 use weapp_core::{MiniProgramProject, ShadowSync, WatcherConfig, WatcherHandle};
-
-const GREEN: &str = "\x1b[32m";
-const BRIGHT_GREEN: &str = "\x1b[92m";
-const DIM_GREEN: &str = "\x1b[2;32m";
-const BOLD: &str = "\x1b[1m";
-const RESET: &str = "\x1b[0m";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -60,7 +66,9 @@ struct DashboardState {
     last_changed: Vec<String>,
     last_removed: Vec<String>,
     ide_opened: bool,
-    build_lines: VecDeque<String>,
+    build_lines: Vec<String>,
+    scroll_offset: usize,
+    auto_follow: bool,
 }
 
 fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
@@ -225,91 +233,160 @@ fn self_resource_usage() -> String {
     "轻量运行中".to_string()
 }
 
-fn render_bar(pct: f64) -> String {
-    let filled = ((pct / 10.0).round() as usize).min(10);
-    let empty = 10 - filled;
-    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
-}
+fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &str) {
+    let green = Style::default().fg(Color::Green);
+    let bright = Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
 
-fn draw_dashboard(state: &DashboardState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(11), // Top monitor card
+            Constraint::Min(6),     // Bottom scrollable build logs
+            Constraint::Length(1),  // Footer help bar
+        ])
+        .split(frame.area());
+
+    // Split top card into info + gauge
+    let top_block = Block::default()
+        .title(Span::styled(
+            format!(" ⚡ WeApp Shadow 实时监控 · {} ", now_hms()),
+            bright,
+        ))
+        .borders(Borders::ALL)
+        .border_style(green);
+    let inner_top = top_block.inner(chunks[0]);
+    frame.render_widget(top_block, chunks[0]);
+
+    let top_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner_top);
+
+    let info_line = Line::from(vec![
+        Span::styled(" 镜像目录: ", green),
+        Span::styled(format!("./{}", state.shadow_name), bright),
+        Span::styled(
+            format!("  ({} 文件 · {:.2}s)   ", state.init_files, state.init_ms as f64 / 1000.0),
+            dim,
+        ),
+        Span::styled("自身占用: ", green),
+        Span::styled(usage.to_string(), bright),
+    ]);
+    frame.render_widget(Paragraph::new(info_line), top_rows[0]);
+
     let blocked = state.total_raw_events.saturating_sub(state.total_synced);
     let pct = if state.total_raw_events > 0 {
         (blocked as f64 / state.total_raw_events as f64) * 100.0
     } else {
         100.0
     };
-    let bar = render_bar(pct);
-    let usage = self_resource_usage();
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(Color::Green).bg(Color::Black))
+        .percent(pct.round().clamp(0.0, 100.0) as u16)
+        .label(format!(
+            "降噪率 {:.1}% (拦截 {} / 同步 {} · 最近 {}ms)",
+            pct, blocked, state.total_synced, state.last_sync_ms
+        ));
+    frame.render_widget(gauge, top_rows[1]);
 
-    let mut out = std::io::stdout().lock();
-    // Clear screen & move cursor to top-left
-    let _ = write!(out, "\x1b[2J\x1b[H");
-    let _ = writeln!(
-        out,
-        "\n  {GREEN}╭─ {BRIGHT_GREEN}{BOLD}⚡ WeApp Shadow 实时监控{RESET}{GREEN} ─────────────────── {} ─╮{RESET}",
-        now_hms()
-    );
-    let _ = writeln!(
-        out,
-        "  {GREEN}│{RESET}  镜像目录: {BRIGHT_GREEN}./{}{RESET}  {DIM_GREEN}(初始 {} 文件 · {:.2}s){RESET}",
-        state.shadow_name,
-        state.init_files,
-        state.init_ms as f64 / 1000.0
-    );
-    let _ = writeln!(
-        out,
-        "  {GREEN}│{RESET}  自身占用: {BRIGHT_GREEN}{}{RESET}",
-        usage
-    );
-    let _ = writeln!(
-        out,
-        "  {GREEN}│{RESET}  降噪效果: {BRIGHT_GREEN}{}{RESET} {GREEN}{BOLD}{:.1}%{RESET}  {DIM_GREEN}(累计拦截 {} / 同步 {} · 最近 {}ms){RESET}",
-        bar, pct, blocked, state.total_synced, state.last_sync_ms
-    );
-    let _ = writeln!(
-        out,
-        "  {GREEN}│{RESET}  IDE 状态: {BRIGHT_GREEN}{}{RESET}",
-        if state.ide_opened {
-            "已自动拉起微信开发者工具"
-        } else {
-            "等待首次编译完成后自动拉起..."
-        }
-    );
-    let _ = writeln!(out, "  {GREEN}├─ 最近更新内容 ({}) ───────────────────────────────────{RESET}",
-        if state.last_sync_time.is_empty() { "暂无" } else { &state.last_sync_time }
-    );
+    let ide_line = Line::from(vec![
+        Span::styled(" IDE 状态: ", green),
+        Span::styled(
+            if state.ide_opened {
+                "已自动拉起微信开发者工具"
+            } else {
+                "等待首次编译完成后自动拉起..."
+            },
+            bright,
+        ),
+        Span::styled(
+            format!(
+                "   最近同步: {}",
+                if state.last_sync_time.is_empty() {
+                    "暂无"
+                } else {
+                    &state.last_sync_time
+                }
+            ),
+            dim,
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(ide_line), top_rows[2]);
+
+    let mut changed_lines: Vec<Line> = Vec::new();
     if state.last_changed.is_empty() && state.last_removed.is_empty() {
-        let _ = writeln!(out, "  {GREEN}│{RESET}    {DIM_GREEN}等待文件变动...{RESET}");
+        changed_lines.push(Line::from(Span::styled(" 等待文件变动...", dim)));
     } else {
-        let mut shown = 0usize;
-        for f in &state.last_changed {
-            if shown >= 5 {
-                break;
-            }
-            let _ = writeln!(out, "  {GREEN}│{RESET}    {BRIGHT_GREEN}✎ {}{RESET}", f);
-            shown += 1;
+        for f in state.last_changed.iter().take(4) {
+            changed_lines.push(Line::from(Span::styled(format!(" ✎ {}", f), bright)));
         }
-        for f in &state.last_removed {
-            if shown >= 5 {
-                break;
-            }
-            let _ = writeln!(out, "  {GREEN}│{RESET}    {GREEN}✕ {}{RESET}", f);
-            shown += 1;
+        for f in state.last_removed.iter().take(2) {
+            changed_lines.push(Line::from(Span::styled(format!(" ✕ {}", f), green)));
         }
         let total = state.last_changed.len() + state.last_removed.len();
-        if total > shown {
-            let _ = writeln!(out, "  {GREEN}│{RESET}    {DIM_GREEN}... 其余 {} 个文件{RESET}", total - shown);
+        if total > changed_lines.len() {
+            changed_lines.push(Line::from(Span::styled(
+                format!(" ... 其余 {} 个文件", total - changed_lines.len()),
+                dim,
+            )));
         }
     }
-    if !state.build_lines.is_empty() {
-        let _ = writeln!(out, "  {GREEN}├─ 构建输出 ──────────────────────────────────────────────{RESET}");
-        for line in &state.build_lines {
-            let _ = writeln!(out, "  {GREEN}│{RESET}    {DIM_GREEN}{}{RESET}", line);
-        }
+    frame.render_widget(Paragraph::new(changed_lines), top_rows[3]);
+
+    // Bottom scrollable build logs
+    let log_height = chunks[1].height.saturating_sub(2) as usize;
+    let total_lines = state.build_lines.len();
+    let max_scroll = total_lines.saturating_sub(log_height);
+    if state.auto_follow {
+        state.scroll_offset = max_scroll;
+    } else if state.scroll_offset > max_scroll {
+        state.scroll_offset = max_scroll;
     }
-    let _ = writeln!(out, "  {GREEN}╰─────────────────────────────────────────────────────────╯{RESET}");
-    let _ = writeln!(out, "  {DIM_GREEN}● 每秒实时刷新中 · 按 Ctrl+C 退出{RESET}");
-    let _ = out.flush();
+
+    let log_title = format!(
+        " 构建输出 ({} 行 · {}) ",
+        total_lines,
+        if state.auto_follow { "自动跟随" } else { "手动滚动中" }
+    );
+    let log_items: Vec<Line> = if state.build_lines.is_empty() {
+        vec![Line::from(Span::styled(" 等待构建输出...", dim))]
+    } else {
+        state
+            .build_lines
+            .iter()
+            .map(|l| Line::from(Span::styled(l.as_str(), green)))
+            .collect()
+    };
+
+    let log_para = Paragraph::new(log_items)
+        .block(
+            Block::default()
+                .title(Span::styled(log_title, bright))
+                .borders(Borders::ALL)
+                .border_style(green),
+        )
+        .wrap(Wrap { trim: false })
+        .scroll((state.scroll_offset as u16, 0));
+    frame.render_widget(log_para, chunks[1]);
+
+    let mut sb_state = ScrollbarState::new(max_scroll.max(1)).position(state.scroll_offset);
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .style(green)
+        .begin_symbol(Some("▲"))
+        .end_symbol(Some("▼"));
+    frame.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
+
+    let footer = Paragraph::new(Line::from(Span::styled(
+        " 鼠标滚轮 / ↑↓ 滚动日志 · G 回到底部跟随 · q / Ctrl+C 退出",
+        dim,
+    )));
+    frame.render_widget(footer, chunks[2]);
 }
 
 #[tokio::main]
@@ -325,7 +402,7 @@ async fn main() -> Result<()> {
     if args.clean_ide_cache {
         let freed = clean_wechat_devtools_cache()?;
         println!(
-            "  {BRIGHT_GREEN}✓{RESET} {GREEN}已清理微信开发者工具缓存与日志 (释放 {:.1} MB){RESET}",
+            "  \x1b[92m✓\x1b[0m \x1b[32m已清理微信开发者工具缓存与日志 (释放 {:.1} MB)\x1b[0m",
             freed as f64 / (1024.0 * 1024.0)
         );
         if args.rest.is_empty() {
@@ -369,6 +446,7 @@ async fn main() -> Result<()> {
         init_files: stats.copied_files + stats.skipped_unchanged,
         init_ms: stats.elapsed_ms,
         ide_opened: args.open && !is_wrapper,
+        auto_follow: true,
         ..Default::default()
     }));
 
@@ -410,18 +488,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Periodic 1s clear-screen refresh
-    let dash_ui = Arc::clone(&dash);
-    let ui_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            ticker.tick().await;
-            let st = dash_ui.lock();
-            draw_dashboard(&st);
-        }
-    });
-
-    if let Some((program, cmd_args)) = wrapped_cmd {
+    // Spawn wrapped child if in wrapper mode
+    let mut child_opt = if let Some((program, cmd_args)) = wrapped_cmd {
         #[cfg(target_os = "windows")]
         let mut child_cmd = {
             let mut c = tokio::process::Command::new("cmd");
@@ -436,7 +504,7 @@ async fn main() -> Result<()> {
         };
 
         let mut child = child_cmd
-            .stdin(Stdio::inherit())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -447,14 +515,11 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let clean = line.trim().to_string();
-                    if !clean.is_empty() {
-                        let mut st = d.lock();
-                        if st.build_lines.len() >= 6 {
-                            st.build_lines.pop_front();
-                        }
-                        st.build_lines.push_back(clean);
+                    let mut st = d.lock();
+                    if st.build_lines.len() >= 2000 {
+                        st.build_lines.drain(0..500);
                     }
+                    st.build_lines.push(line);
                 }
             });
         }
@@ -463,43 +528,108 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let clean = line.trim().to_string();
-                    if !clean.is_empty() {
-                        let mut st = d.lock();
-                        if st.build_lines.len() >= 6 {
-                            st.build_lines.pop_front();
-                        }
-                        st.build_lines.push_back(clean);
+                    let mut st = d.lock();
+                    if st.build_lines.len() >= 2000 {
+                        st.build_lines.drain(0..500);
                     }
+                    st.build_lines.push(line);
                 }
             });
         }
-
-        let status = tokio::select! {
-            res = child.wait() => res?,
-            _ = tokio::signal::ctrl_c() => {
-                let _ = child.kill().await;
-                ui_task.abort();
-                watch_task.abort();
-                println!("\n  {GREEN}已停止构建与监听。{RESET}\n");
-                return Ok(());
-            }
-        };
-
-        ui_task.abort();
-        watch_task.abort();
-        if !status.success() {
-            bail!("Wrapped command exited with status: {}", status);
-        }
+        Some(child)
     } else {
-        tokio::select! {
-            _ = watch_task => {}
-            _ = tokio::signal::ctrl_c() => {
-                ui_task.abort();
-                println!("\n  {GREEN}已停止监听。{RESET}\n");
+        None
+    };
+
+    // Enter interactive ratatui Alternate Screen + Mouse Capture
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut last_usage_check = std::time::Instant::now() - Duration::from_secs(2);
+    let mut cached_usage = self_resource_usage();
+
+    loop {
+        if last_usage_check.elapsed() >= Duration::from_secs(1) {
+            cached_usage = self_resource_usage();
+            last_usage_check = std::time::Instant::now();
+        }
+
+        {
+            let mut st = dash.lock();
+            terminal.draw(|f| render_tui(f, &mut st, &cached_usage))?;
+        }
+
+        if event::poll(Duration::from_millis(80))? {
+            match event::read()? {
+                Event::Key(k) => {
+                    if k.code == KeyCode::Char('q')
+                        || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+                    {
+                        break;
+                    }
+                    let mut st = dash.lock();
+                    match k.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            st.auto_follow = false;
+                            st.scroll_offset = st.scroll_offset.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            st.scroll_offset = st.scroll_offset.saturating_add(1);
+                        }
+                        KeyCode::PageUp => {
+                            st.auto_follow = false;
+                            st.scroll_offset = st.scroll_offset.saturating_sub(10);
+                        }
+                        KeyCode::PageDown => {
+                            st.scroll_offset = st.scroll_offset.saturating_add(10);
+                        }
+                        KeyCode::Char('g') => {
+                            st.auto_follow = false;
+                            st.scroll_offset = 0;
+                        }
+                        KeyCode::Char('G') => {
+                            st.auto_follow = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(m) => {
+                    let mut st = dash.lock();
+                    match m.kind {
+                        MouseEventKind::ScrollUp => {
+                            st.auto_follow = false;
+                            st.scroll_offset = st.scroll_offset.saturating_sub(3);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            st.scroll_offset = st.scroll_offset.saturating_add(3);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Check if wrapped child exited
+        if let Some(child) = child_opt.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
             }
         }
     }
+
+    // Cleanly restore terminal
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    terminal.show_cursor()?;
+
+    if let Some(mut child) = child_opt {
+        let _ = child.kill().await;
+    }
+    watch_task.abort();
 
     Ok(())
 }

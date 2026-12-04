@@ -62,6 +62,7 @@ struct Args {
 struct DashboardState {
     shadow_name: String,
     init_files: usize,
+    turbo_status: String,
     total_raw_events: usize,
     total_synced: usize,
     last_sync_ms: u64,
@@ -499,6 +500,8 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
     let ide_line = Line::from(vec![
         Span::styled(" 微信IDE: ", green),
         Span::styled(ide_usage.to_string(), bright),
+        Span::styled("  |  ", dim),
+        Span::styled(state.turbo_status.clone(), bright),
         Span::styled(
             format!(
                 "  |  最近同步: {}",
@@ -659,9 +662,23 @@ async fn main() -> Result<()> {
         .unwrap_or("dist-shadow")
         .to_string();
 
+    let cache_dir = project.project_dir.join("node_modules/.cache/weapp-shadow-webpack");
+    let has_cache = cache_dir.exists()
+        && std::fs::read_dir(&cache_dir)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+    let turbo_status = if !args.fast {
+        "普通模式".to_string()
+    } else if has_cache {
+        "⚡ Turbo加速: 已命中磁盘缓存".to_string()
+    } else {
+        "⚡ Turbo加速: 首次建缓存中".to_string()
+    };
+
     let dash = Arc::new(Mutex::new(DashboardState {
         shadow_name,
         init_files: stats.copied_files + stats.skipped_unchanged,
+        turbo_status,
         ide_opened: args.open && !is_wrapper,
         auto_follow: true,
         ..Default::default()

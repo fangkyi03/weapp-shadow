@@ -159,15 +159,20 @@ function patchWebpackConfig(cfg) {
 Module._load = function (request, parent, isMain) {
   const exported = origLoad.apply(this, arguments);
   if (request === 'webpack' && typeof exported === 'function' && !exported.__weappShadowPatched) {
-    const wrapped = function (options, ...rest) {
-      try {
-        patchWebpackConfig(options);
-      } catch (_) {}
-      return exported.call(this, options, ...rest);
-    };
-    Object.assign(wrapped, exported);
-    wrapped.__weappShadowPatched = true;
-    return wrapped;
+    const proxy = new Proxy(exported, {
+      apply(target, thisArg, argArray) {
+        try {
+          if (argArray && argArray[0]) {
+            patchWebpackConfig(argArray[0]);
+          }
+        } catch (_) {}
+        return Reflect.apply(target, thisArg, argArray);
+      }
+    });
+    try {
+      Object.defineProperty(exported, '__weappShadowPatched', { value: true });
+    } catch (_) {}
+    return proxy;
   }
   return exported;
 };
@@ -897,6 +902,7 @@ async fn main() -> Result<()> {
     let mut last_usage_check = std::time::Instant::now() - Duration::from_secs(2);
     let mut cached_usage = self_resource_usage();
     let mut cached_ide_usage = wechat_ide_resource_usage();
+    let mut child_exited_early = false;
 
     loop {
         if last_usage_check.elapsed() >= Duration::from_secs(1) {
@@ -977,6 +983,7 @@ async fn main() -> Result<()> {
         // Check if wrapped child exited
         if let Some(child) = child_opt.as_mut() {
             if let Ok(Some(_)) = child.try_wait() {
+                child_exited_early = true;
                 break;
             }
         }
@@ -986,6 +993,15 @@ async fn main() -> Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
+
+    if child_exited_early {
+        let st = dash.lock();
+        eprintln!("\n[weapp-shadow] 构建进程已退出，最后日志如下：");
+        let start = st.build_lines.len().saturating_sub(25);
+        for line in &st.build_lines[start..] {
+            eprintln!("  {}", line);
+        }
+    }
 
     if let Some(mut child) = child_opt {
         let _ = child.kill().await;

@@ -24,7 +24,7 @@ pub struct ShadowSyncStats {
 }
 
 impl ShadowSync {
-    pub fn init(project: &MiniProgramProject, shadow_root: impl AsRef<Path>) -> Result<(Self, ShadowSyncStats)> {
+    pub fn init(project: &MiniProgramProject, shadow_root: impl AsRef<Path>, clean_first: bool) -> Result<(Self, ShadowSyncStats)> {
         let start = Instant::now();
         let shadow_root = shadow_root.as_ref().to_path_buf();
         let rel_mp = project
@@ -32,6 +32,10 @@ impl ShadowSync {
             .strip_prefix(&project.project_dir)
             .unwrap_or_else(|_| Path::new("dist"));
         let shadow_miniprogram_dir = shadow_root.join(rel_mp);
+
+        if clean_first && shadow_miniprogram_dir.exists() {
+            let _ = fs::remove_dir_all(&shadow_miniprogram_dir);
+        }
 
         fs::create_dir_all(&shadow_miniprogram_dir)
             .with_context(|| format!("Failed to create shadow dir {:?}", shadow_miniprogram_dir))?;

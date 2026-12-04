@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/weapp-core",
+    "crates/weapp-shadow",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["WeApp Shadow"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+lru = "0.12"
+notify = "6.1"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+walkdir = "2.5"

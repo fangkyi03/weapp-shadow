@@ -1,0 +1,17 @@
+[package]
+name = "weapp-shadow"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "weapp-shadow"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+weapp-core = { path = "../weapp-core" }

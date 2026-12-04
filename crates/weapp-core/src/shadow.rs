@@ -1,0 +1,242 @@
+use crate::project::MiniProgramProject;
+use crate::watcher::FileBatchDiff;
+use anyhow::{Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tracing::info;
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone)]
+pub struct ShadowSync {
+    pub shadow_root: PathBuf,
+    pub shadow_miniprogram_dir: PathBuf,
+    pub source_project_dir: PathBuf,
+    pub source_miniprogram_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShadowSyncStats {
+    pub copied_files: usize,
+    pub removed_files: usize,
+    pub skipped_unchanged: usize,
+    pub elapsed_ms: u64,
+}
+
+impl ShadowSync {
+    pub fn init(project: &MiniProgramProject, shadow_root: impl AsRef<Path>) -> Result<(Self, ShadowSyncStats)> {
+        let start = Instant::now();
+        let shadow_root = shadow_root.as_ref().to_path_buf();
+        let rel_mp = project
+            .miniprogram_dir
+            .strip_prefix(&project.project_dir)
+            .unwrap_or_else(|_| Path::new("dist"));
+        let shadow_miniprogram_dir = shadow_root.join(rel_mp);
+
+        fs::create_dir_all(&shadow_miniprogram_dir)
+            .with_context(|| format!("Failed to create shadow dir {:?}", shadow_miniprogram_dir))?;
+
+        // If parent directory is itself a git repo (monorepo), auto-add shadow dir to its .gitignore
+        ensure_parent_gitignore(&shadow_root);
+
+        // Sync project.config.json and project.private.config.json
+        for cfg_name in ["project.config.json", "project.private.config.json"] {
+            let src = project.project_dir.join(cfg_name);
+            let dst = shadow_root.join(cfg_name);
+            if src.exists() {
+                copy_if_changed(&src, &dst)?;
+            }
+        }
+        // Auto-optimize dist-shadow/project.private.config.json for lag-free WeChat DevTools
+        ensure_optimized_private_config(&shadow_root);
+
+        let mut copied_files = 0usize;
+        let mut skipped_unchanged = 0usize;
+        let mut valid_rel_paths = std::collections::HashSet::new();
+
+        for entry in WalkDir::new(&project.miniprogram_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let rel = match path.strip_prefix(&project.miniprogram_dir) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if rel.to_string_lossy().ends_with(".DS_Store") {
+                continue;
+            }
+            valid_rel_paths.insert(rel.to_path_buf());
+            let dst = shadow_miniprogram_dir.join(rel);
+            if copy_if_changed(path, &dst)? {
+                copied_files += 1;
+            } else {
+                skipped_unchanged += 1;
+            }
+        }
+
+        // Prune stale orphan files in shadow_miniprogram_dir that no longer exist in source dist/
+        let mut removed_files = 0usize;
+        for entry in WalkDir::new(&shadow_miniprogram_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(&shadow_miniprogram_dir) {
+                if !valid_rel_paths.contains(rel) && fs::remove_file(path).is_ok() {
+                    removed_files += 1;
+                }
+            }
+        }
+
+        let stats = ShadowSyncStats {
+            copied_files,
+            removed_files,
+            skipped_unchanged,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        };
+
+        info!(
+            "ShadowSync initialized at {:?}: copied={}, skipped_unchanged={}, elapsed={}ms",
+            shadow_root, stats.copied_files, stats.skipped_unchanged, stats.elapsed_ms
+        );
+
+        Ok((
+            Self {
+                shadow_root,
+                shadow_miniprogram_dir,
+                source_project_dir: project.project_dir.clone(),
+                source_miniprogram_dir: project.miniprogram_dir.clone(),
+            },
+            stats,
+        ))
+    }
+
+    pub fn apply_batch(&self, diff: &FileBatchDiff) -> ShadowSyncStats {
+        let start = Instant::now();
+        let mut copied_files = 0usize;
+        let mut removed_files = 0usize;
+        let mut skipped_unchanged = diff.skipped_unchanged;
+
+        for rel in &diff.changed_files {
+            let src = self.source_miniprogram_dir.join(rel);
+            let dst = self.shadow_miniprogram_dir.join(rel);
+            if src.is_file() {
+                match copy_if_changed(&src, &dst) {
+                    Ok(true) => copied_files += 1,
+                    Ok(false) => skipped_unchanged += 1,
+                    Err(_) => {}
+                }
+            }
+        }
+
+        for rel in &diff.removed_files {
+            let dst = self.shadow_miniprogram_dir.join(rel);
+            if dst.exists() && fs::remove_file(&dst).is_ok() {
+                removed_files += 1;
+            }
+        }
+
+        let stats = ShadowSyncStats {
+            copied_files,
+            removed_files,
+            skipped_unchanged,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        };
+
+        if copied_files > 0 || removed_files > 0 {
+            info!(
+                "ShadowSync batch #{}: raw_events={} -> synced={} removed={} skipped={} ({}ms)",
+                diff.batch_id,
+                diff.raw_events,
+                stats.copied_files,
+                stats.removed_files,
+                stats.skipped_unchanged,
+                stats.elapsed_ms
+            );
+        }
+
+        stats
+    }
+}
+
+fn ensure_optimized_private_config(shadow_root: &Path) {
+    let path = shadow_root.join("project.private.config.json");
+    let mut json: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let setting = json
+        .as_object_mut()
+        .unwrap()
+        .entry("setting")
+        .or_insert_with(|| serde_json::json!({}));
+
+    if let Some(obj) = setting.as_object_mut() {
+        for (k, v) in [
+            ("es6", false),
+            ("enhance", false),
+            ("postcss", false),
+            ("minified", false),
+            ("minifyWXSS", false),
+            ("minifyWXML", false),
+            ("checkSiteMap", false),
+            ("autoAudits", false),
+            ("compileHotReLoad", true),
+            ("ignoreDevUnusedFiles", true),
+        ] {
+            obj.entry(k).or_insert(serde_json::Value::Bool(v));
+        }
+    }
+
+    if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+        let _ = fs::write(&path, pretty);
+    }
+}
+
+fn ensure_parent_gitignore(shadow_root: &Path) {
+    let Some(parent) = shadow_root.parent() else {
+        return;
+    };
+    if !parent.join(".git").exists() {
+        return;
+    }
+    let Some(name) = shadow_root.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let entry = format!("{}/", name);
+    let gitignore = parent.join(".gitignore");
+    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == entry || l.trim() == name) {
+        return;
+    }
+    let prefix = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let _ = fs::write(&gitignore, format!("{}{}{}\n", existing, prefix, entry));
+}
+
+fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool> {
+    let src_bytes = fs::read(src)?;
+    if dst.exists() {
+        if let Ok(dst_bytes) = fs::read(dst) {
+            if blake3::hash(&src_bytes) == blake3::hash(&dst_bytes) {
+                return Ok(false);
+            }
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, src_bytes)?;
+    Ok(true)
+}

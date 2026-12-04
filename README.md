@@ -1,14 +1,14 @@
 # ⚡ WeApp Shadow (`weapp-shadow`)
 
-**基于 Rust 的微信开发者工具防卡顿镜像代理 CLI**（支持 **macOS & Windows**）。
+**专为解决小程序热更新（Hot Reload / Watch）卡顿打造的 Rust 镜像代理 CLI**（支持 **macOS & Windows**）。
 
-专为 **Taro / uni-app 等大型小程序项目**（如 15,000+ 编译产物文件、170 MB+ `dist/`）打造：在不修改业务代码、不降级微信开发者工具、100% 保留官方全部 `wx.*` API 与调试能力的前提下，彻底消灭微信开发者工具 `2.x`（Electron）因 `onFileChange` 事件洪峰导致的主进程 100% 卡死问题。
+> **核心解决的问题**：在 Taro / uni-app 等大型小程序项目开发时，**每次改代码触发热更新都会一次性产生海量文件变更**，微信开发者工具会持续监听每一次文件变化，进而**反复触发多次编译与主进程 IPC 拥堵**，导致 IDE 严重卡顿甚至假死。`weapp-shadow` 在不改业务代码、不降级微信开发者工具、100% 保留官方 `wx.*` API 的前提下，彻底消除热更新卡顿。
 
 ---
 
-## 为什么会卡死？`weapp-shadow` 如何解决？
+## 为什么热更新会这么卡？`weapp-shadow` 如何解决？
 
-Taro / Webpack 每次热更新都会一次性重写 `dist/` 下成千上万个 `sub-common/*.js` 与 `.js.map` 文件。微信开发者工具 `2.x` 会将每一次 `onFileChange` 逐条通过 Electron IPC 序列化发给主进程并狂写日志，瞬间把主进程和 `NodeService` 打死。
+在 Taro / Webpack 等工程化小程序项目里，哪怕你只改了一行代码，热更新时也会在 `dist/` 下重写成百上千个分包产物文件（`sub-common/*.js`、`*.js.map` 等）。微信开发者工具一直在监听目录变化，**每来一波文件变更就会触发一次甚至多次重复编译**，同时把海量 `onFileChange` 事件逐条发给 Electron 主进程并狂写日志，瞬间把主进程和 `NodeService` 打满。
 
 `weapp-shadow` 作为一层极轻量的 Rust 代理挡在中间：
 1. 监听原项目 `dist/`，通过 **自适应防抖批处理（默认 250ms）** 将数千条文件事件合并为单次批次；

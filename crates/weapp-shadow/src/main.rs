@@ -128,18 +128,19 @@ fn spawn_lazy_activation_server(
                                                 &cfg_p,
                                                 serde_json::to_string_pretty(&json).unwrap_or_default(),
                                             );
-                                            // Touch target page source file to trigger Webpack incremental rebuild
-                                            for ext in ["jsx", "tsx", "js", "ts"] {
-                                                let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
-                                                if candidate.exists() {
-                                                    if let Ok(bytes) = std::fs::read(&candidate) {
-                                                        let _ = std::fs::write(&candidate, bytes);
+                                            // Touch lazy-stub.js (which Webpack is actively watching!) to trigger immediate rebuild
+                                            if let Some(dir) = cfg_p.parent() {
+                                                let stub_p = dir.join("lazy-stub.js");
+                                                if let Ok(mut stub_txt) = std::fs::read_to_string(&stub_p) {
+                                                    if let Some(idx) = stub_txt.find("\n// __trigger__:") {
+                                                        stub_txt.truncate(idx);
                                                     }
-                                                    break;
+                                                    stub_txt.push_str(&format!("\n// __trigger__: {}", now_hms()));
+                                                    let _ = std::fs::write(&stub_p, stub_txt);
                                                 }
                                             }
                                             let mut st = d.lock();
-                                            st.build_lines.push(format!("[weapp-shadow lazy] 已按需激活分包: {}", pkg));
+                                            st.build_lines.push(format!("[weapp-shadow lazy] 已按需激活分包: {} (正在触发增量编译...)", pkg));
                                         }
                                     }
                                 }

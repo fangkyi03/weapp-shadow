@@ -283,8 +283,8 @@ module.exports = function weappShadowLazyLoader(source) {
     let mut initial_active: Vec<String> = Vec::new();
 
     for sp in &project.sub_packages {
-        // Keep AsyncPackage active from startup so TabBar async components render immediately
-        if sp.root.contains("AsyncPackage") && !initial_active.contains(&sp.root) {
+        // Keep async subpackages active from startup so TabBar async components render immediately
+        if sp.root.to_lowercase().contains("async") && !initial_active.contains(&sp.root) {
             initial_active.push(sp.root.clone());
         }
         for p in &sp.pages {
@@ -325,6 +325,64 @@ function resolveSwcLoader() {
   }
 }
 
+function resolveThreadLoader() {
+  const globalSwc = path.join(os.homedir(), '.weapp-shadow', 'swc', 'node_modules');
+  try {
+    return require.resolve('thread-loader', { paths: [process.cwd(), globalSwc] });
+  } catch (_) {
+    return null;
+  }
+}
+
+function makeThreadUse(threadLoaderPath) {
+  const cpus = os.cpus().length || 4;
+  return {
+    loader: threadLoaderPath,
+    options: {
+      workers: Math.min(Math.max(cpus - 2, 2), 6),
+      workerParallelJobs: 50,
+      poolTimeout: Infinity
+    }
+  };
+}
+
+function isAutoprefixerPlugin(p) {
+  if (!p) return false;
+  if (typeof p === 'string') return p.includes('autoprefixer');
+  if (Array.isArray(p)) return typeof p[0] === 'string' && p[0].includes('autoprefixer');
+  if (typeof p === 'object' || typeof p === 'function') {
+    return p.postcssPlugin === 'autoprefixer';
+  }
+  return false;
+}
+
+function stripAutoprefixerFromPostcss(u) {
+  if (!u || typeof u !== 'object' || !u.options) return 0;
+  let stripped = 0;
+  const opts = u.options;
+  if (opts.postcssOptions && typeof opts.postcssOptions === 'function') {
+    const origFn = opts.postcssOptions;
+    opts.postcssOptions = function () {
+      const res = origFn.apply(this, arguments);
+      if (res && Array.isArray(res.plugins)) {
+        res.plugins = res.plugins.filter((p) => !isAutoprefixerPlugin(p));
+      }
+      return res;
+    };
+    stripped++;
+  } else if (opts.postcssOptions && Array.isArray(opts.postcssOptions.plugins)) {
+    const before = opts.postcssOptions.plugins.length;
+    opts.postcssOptions.plugins = opts.postcssOptions.plugins.filter((p) => !isAutoprefixerPlugin(p));
+    if (opts.postcssOptions.plugins.length < before) stripped++;
+  }
+  if (Array.isArray(opts.plugins)) {
+    const before = opts.plugins.length;
+    opts.plugins = opts.plugins.filter((p) => !isAutoprefixerPlugin(p));
+    if (opts.plugins.length < before) stripped++;
+  }
+  return stripped;
+}
+
 function makeSwcUse(swcLoaderPath) {
   return {
     loader: swcLoaderPath,
@@ -353,15 +411,15 @@ function enableBabelCache(u) {
   return u;
 }
 
-function replaceBabelWithSwc(rules, swcLoaderPath) {
+function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stats) {
   if (!Array.isArray(rules)) return 0;
   let patched = 0;
   const extraRules = [];
 
   for (const rule of rules) {
     if (!rule || typeof rule !== 'object') continue;
-    if (Array.isArray(rule.oneOf)) patched += replaceBabelWithSwc(rule.oneOf, swcLoaderPath);
-    if (Array.isArray(rule.rules)) patched += replaceBabelWithSwc(rule.rules, swcLoaderPath);
+    if (Array.isArray(rule.oneOf)) patched += replaceBabelWithSwc(rule.oneOf, swcLoaderPath, threadLoaderPath, isDev, stats);
+    if (Array.isArray(rule.rules)) patched += replaceBabelWithSwc(rule.rules, swcLoaderPath, threadLoaderPath, isDev, stats);
 
     // 1. Enable babel-loader's own safe per-file disk cache (never breaks Taro base.wxml)
     if (typeof rule.loader === 'string' && rule.loader.includes('babel-loader')) {
@@ -369,36 +427,84 @@ function replaceBabelWithSwc(rules, swcLoaderPath) {
         cacheDirectory: true,
         cacheCompression: false
       });
+      if (isDev && threadLoaderPath) {
+        const babelEntry = { loader: rule.loader, options: rule.options };
+        delete rule.loader;
+        delete rule.options;
+        rule.use = [makeThreadUse(threadLoaderPath), babelEntry];
+        stats.threaded++;
+      }
       patched++;
     }
     if (Array.isArray(rule.use)) {
       let hasBabel = false;
+      let babelIdx = -1;
+      let hasThread = false;
       for (let i = 0; i < rule.use.length; i++) {
         const u = rule.use[i];
         const loaderName = typeof u === 'string' ? u : (u && u.loader);
+        if (loaderName && String(loaderName).includes('thread-loader')) {
+          hasThread = true;
+        }
         if (loaderName && String(loaderName).includes('babel-loader')) {
           rule.use[i] = enableBabelCache(u);
           hasBabel = true;
+          if (babelIdx === -1) babelIdx = i;
           patched++;
         }
+        // 3. In dev mode, strip autoprefixer from postcss-loader (WeChat MiniProgram uses fixed WebView/Chromium)
+        if (isDev && loaderName && String(loaderName).includes('postcss-loader')) {
+          stats.postcssStripped += stripAutoprefixerFromPostcss(u);
+        }
       }
-      // 2. For third-party node_modules (excluding biz-micro-services-ui, @taroify, mobx, react), offload JS/TS to Rust swc-loader
+      // Attach thread-loader right before babel-loader ONLY if no linaria loader comes after it
+      if (isDev && hasBabel && !hasThread && threadLoaderPath && babelIdx >= 0) {
+        let hasLinariaAfter = false;
+        for (let j = babelIdx + 1; j < rule.use.length; j++) {
+          const u = rule.use[j];
+          const loaderName = typeof u === 'string' ? u : (u && u.loader);
+          if (loaderName && String(loaderName).includes('linaria')) {
+            hasLinariaAfter = true;
+            break;
+          }
+        }
+        if (!hasLinariaAfter) {
+          rule.use.splice(babelIdx, 0, makeThreadUse(threadLoaderPath));
+          stats.threaded++;
+        }
+      }
+      // 2. For third-party node_modules (excluding UI libraries, @taroify, mobx, react, or WEAPP_SHADOW_SWC_EXCLUDE), offload JS/TS to Rust swc-loader
       if (hasBabel && swcLoaderPath && rule.test && String(rule.test).includes('sx')) {
+        const extraExcludes = (process.env.WEAPP_SHADOW_SWC_EXCLUDE || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
         extraRules.push({
           test: /\.[tj]sx?$/i,
           include: (fp) =>
             /[\\/]node_modules[\\/]/.test(fp) &&
-            !fp.includes('biz-micro-services-ui') &&
+            !/-ui[\\/]/.test(fp) &&
             !fp.includes('@taroify') &&
             !fp.includes('mobx') &&
             !fp.includes('/react/') &&
-            !fp.includes('\\react\\'),
+            !fp.includes('\\react\\') &&
+            !extraExcludes.some((ex) => fp.includes(ex)),
           use: [makeSwcUse(swcLoaderPath)]
         });
       }
-    } else if (rule.use && typeof rule.use === 'object' && typeof rule.use.loader === 'string' && rule.use.loader.includes('babel-loader')) {
-      rule.use = enableBabelCache(rule.use);
-      patched++;
+    } else if (rule.use && typeof rule.use === 'object') {
+      if (typeof rule.use.loader === 'string' && rule.use.loader.includes('babel-loader')) {
+        const babelEntry = enableBabelCache(rule.use);
+        if (isDev && threadLoaderPath) {
+          rule.use = [makeThreadUse(threadLoaderPath), babelEntry];
+          stats.threaded++;
+        } else {
+          rule.use = babelEntry;
+        }
+        patched++;
+      } else if (isDev && typeof rule.use.loader === 'string' && rule.use.loader.includes('postcss-loader')) {
+        stats.postcssStripped += stripAutoprefixerFromPostcss(rule.use);
+      }
     }
   }
 
@@ -424,7 +530,7 @@ function patchWebpackConfig(cfg) {
     // Pure in-memory cache keeps node_modules parsed in RAM across hot-reloads without triggering Taro disk-cache base.wxml bug
     cfg.cache = { type: 'memory', maxGenerations: Infinity };
     cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
-      ignored: /(?:dist-shadow|node_modules[\\/](?!biz-micro-services-ui))/
+      ignored: /(?:dist-shadow|[\\/]node_modules[\\/])/
     });
     cfg.optimization = Object.assign({}, cfg.optimization || {}, {
       usedExports: false,
@@ -433,12 +539,21 @@ function patchWebpackConfig(cfg) {
       removeEmptyChunks: false
     });
   }
+  const isDev = cfg.mode === 'development';
   const swcLoaderPath = resolveSwcLoader();
-  if (swcLoaderPath && cfg.module && Array.isArray(cfg.module.rules)) {
-    const count = replaceBabelWithSwc(cfg.module.rules, swcLoaderPath);
-    if (count > 0 && !process.__weappShadowLogged) {
+  const threadLoaderPath = resolveThreadLoader();
+  if (cfg.module && Array.isArray(cfg.module.rules)) {
+    const stats = { threaded: 0, postcssStripped: 0 };
+    const count = replaceBabelWithSwc(cfg.module.rules, swcLoaderPath, threadLoaderPath, isDev, stats);
+    if ((count > 0 || stats.postcssStripped > 0) && !process.__weappShadowLogged) {
       process.__weappShadowLogged = true;
-      console.log('[weapp-shadow turbo] 已用 Rust swc-loader 替换 ' + count + ' 处 babel-loader');
+      const parts = [];
+      if (swcLoaderPath && count > 0) parts.push('SWC 加速 ' + count + ' 处');
+      if (stats.threaded > 0) parts.push('thread-loader 多进程 ' + stats.threaded + ' 处');
+      if (stats.postcssStripped > 0) parts.push('已跳过 ' + stats.postcssStripped + ' 处 autoprefixer');
+      if (parts.length > 0) {
+        console.log('[weapp-shadow turbo] ' + parts.join(' | '));
+      }
     }
   }
 
@@ -452,7 +567,7 @@ function patchWebpackConfig(cfg) {
         enforce: 'pre',
         use: [loaderPath]
       });
-      console.log('[weapp-shadow lazy] 已挂载按需分包懒编译 Loader（主包与 AsyncPackage 正常编译）');
+      console.log('[weapp-shadow lazy] 已挂载按需分包懒编译 Loader（主包与异步分包正常编译）');
     }
   }
 }

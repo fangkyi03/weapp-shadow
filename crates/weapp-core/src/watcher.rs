@@ -177,7 +177,21 @@ pub fn process_batch(
     let mut removed_files = Vec::new();
     let mut affected_pkgs: HashSet<String> = HashSet::new();
 
+    // Expand any directory events (macOS FSEvents often coalesces new subdir creations into a single dir event)
+    let mut expanded_paths: HashSet<PathBuf> = HashSet::new();
     for path in pending_paths {
+        if path.is_dir() {
+            for entry in walkdir::WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
+                if entry.path().is_file() {
+                    expanded_paths.insert(entry.path().to_path_buf());
+                }
+            }
+        } else {
+            expanded_paths.insert(path);
+        }
+    }
+
+    for path in expanded_paths {
         let rel = match path.strip_prefix(root_dir) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,

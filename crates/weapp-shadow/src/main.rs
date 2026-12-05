@@ -186,11 +186,18 @@ export default function WeappShadowLazyStub() {
       const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : [];
       const cur = pages[pages.length - 1];
       const route = cur && cur.route ? cur.route : '';
-      if (route && typeof wx !== 'undefined' && wx.request) {
-        wx.request({
-          url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
-          method: 'GET'
-        });
+      if (route && typeof wx !== 'undefined') {
+        try {
+          const opts = (cur && cur.options) || {};
+          const qs = Object.keys(opts).map(k => k + '=' + encodeURIComponent(opts[k])).join('&');
+          wx.setStorageSync('__WEAPP_SHADOW_PENDING_URL__', '/' + route + (qs ? '?' + qs : ''));
+        } catch (_) {}
+        if (wx.request) {
+          wx.request({
+            url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
+            method: 'GET'
+          });
+        }
       }
     } catch (_) {}
   }, []);
@@ -205,6 +212,10 @@ export default function WeappShadowLazyStub() {
 module.exports = function weappShadowLazyLoader(source) {
   const cfgPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
   const rp = String(this.resourcePath || '').replace(/\\/g, '/');
+  // Auto-restore pending lazy route after WeChat DevTools reloads app
+  if (rp.endsWith('/src/app.jsx') || rp.endsWith('/src/app.tsx') || rp.endsWith('/src/app.js')) {
+    return source + `\n;setTimeout(function(){try{if(typeof wx!=='undefined'&&wx.getStorageSync){var u=wx.getStorageSync('__WEAPP_SHADOW_PENDING_URL__');if(u){wx.removeStorageSync('__WEAPP_SHADOW_PENDING_URL__');wx.navigateTo({url:u});}}}catch(_){}},600);\n`;
+  }
   if (!rp.includes('/src/') || rp.endsWith('.config.js') || rp.endsWith('.config.ts')) {
     return source;
   }

@@ -136,7 +136,17 @@ impl ShadowSync {
         let mut removed_files = 0usize;
         let mut skipped_unchanged = diff.skipped_unchanged;
 
-        for rel in &diff.changed_files {
+        // Sort so shared/sub-common chunks are written BEFORE page entry index.js files
+        let mut ordered = diff.changed_files.clone();
+        ordered.sort_by_key(|rel| {
+            if rel.contains("sub-common/") || rel.contains("vendors") || rel.contains("common") {
+                0
+            } else {
+                1
+            }
+        });
+
+        for rel in &ordered {
             let src = self.source_miniprogram_dir.join(rel);
             let dst = self.shadow_miniprogram_dir.join(rel);
             if src.is_file() {

@@ -282,11 +282,17 @@ function replaceBabelWithSwc(rules, swcLoaderPath) {
           patched++;
         }
       }
-      // 2. For third-party node_modules (excluding biz-micro-services-ui), offload JS/TS to Rust swc-loader
+      // 2. For third-party node_modules (excluding biz-micro-services-ui, @taroify, mobx, react), offload JS/TS to Rust swc-loader
       if (hasBabel && swcLoaderPath && rule.test && String(rule.test).includes('sx')) {
         extraRules.push({
           test: /\.[tj]sx?$/i,
-          include: (fp) => /[\\/]node_modules[\\/]/.test(fp) && !fp.includes('biz-micro-services-ui') && !fp.includes('@taroify'),
+          include: (fp) =>
+            /[\\/]node_modules[\\/]/.test(fp) &&
+            !fp.includes('biz-micro-services-ui') &&
+            !fp.includes('@taroify') &&
+            !fp.includes('mobx') &&
+            !fp.includes('/react/') &&
+            !fp.includes('\\react\\'),
           use: [makeSwcUse(swcLoaderPath)]
         });
       }
@@ -348,6 +354,9 @@ function patchWebpackConfig(cfg) {
           compiler.hooks.normalModuleFactory.tap('WeappShadowLazyPlugin', (nmf) => {
             nmf.hooks.beforeResolve.tap('WeappShadowLazyPlugin', (resolveData) => {
               if (!resolveData || !resolveData.request) return;
+              // ONLY stub Taro page entries (issuer is empty or taro-loader), NEVER stub normal JS/service imports
+              const issuer = (resolveData.contextInfo && resolveData.contextInfo.issuer) || '';
+              if (issuer && !issuer.includes('taro-loader')) return;
               try {
                 const lazyCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
                 const subs = lazyCfg.subPackages || [];

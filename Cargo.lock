@@ -1111,6 +1111,7 @@ dependencies = [
  "crossterm",
  "parking_lot",
  "ratatui",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

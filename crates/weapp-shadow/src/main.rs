@@ -45,9 +45,13 @@ struct Args {
     #[arg(short = 'o', long, default_value_t = false)]
     open: bool,
 
-    /// 零风险 Turbo 加速模式（运行时自动注入 Webpack 5 磁盘持久化缓存 + 轻量 SourceMap）
+    /// 零风险 Turbo 加速模式（运行时自动注入 Rust SWC + 轻量 SourceMap）
     #[arg(short = 'f', long, default_value_t = false)]
     fast: bool,
+
+    /// 按需分包懒编译模式（主包与 TabBar 正常编译，未访问分包先用占位壳顶替，点到再编）
+    #[arg(short = 'l', long, default_value_t = false)]
+    lazy: bool,
 
     /// 显示底层详细调试日志
     #[arg(short, long, default_value_t = false)]
@@ -80,6 +84,123 @@ struct DashboardState {
 
 fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
     Ok(canonical_project.join("dist-shadow"))
+}
+
+fn spawn_lazy_activation_server(
+    project: Arc<MiniProgramProject>,
+    cfg_path: PathBuf,
+    dash: Arc<Mutex<DashboardState>>,
+) {
+    tokio::spawn(async move {
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:3721").await else {
+            return;
+        };
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let proj = Arc::clone(&project);
+            let cfg_p = cfg_path.clone();
+            let d = Arc::clone(&dash);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut activated_pkg = String::new();
+                if let Some(first_line) = req.lines().next() {
+                    if let Some(path_part) = first_line.split_whitespace().nth(1) {
+                        if let Some(q_idx) = path_part.find("page=") {
+                            let raw_page = &path_part[q_idx + 5..];
+                            let raw_page = raw_page.split('&').next().unwrap_or(raw_page);
+                            let page = raw_page.replace("%2F", "/").replace("%2f", "/");
+                            let pkg = proj.resolve_package_for_rel_path(&page);
+                            if pkg != "__main__" {
+                                activated_pkg = pkg.clone();
+                                if let Ok(txt) = std::fs::read_to_string(&cfg_p) {
+                                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                        let mut changed = false;
+                                        if let Some(arr) = json.get_mut("active").and_then(|v| v.as_array_mut()) {
+                                            if !arr.iter().any(|v| v.as_str() == Some(pkg.as_str())) {
+                                                arr.push(serde_json::Value::String(pkg.clone()));
+                                                changed = true;
+                                            }
+                                        }
+                                        if changed {
+                                            let _ = std::fs::write(
+                                                &cfg_p,
+                                                serde_json::to_string_pretty(&json).unwrap_or_default(),
+                                            );
+                                            // Touch target page source file to trigger Webpack incremental rebuild
+                                            for ext in ["jsx", "tsx", "js", "ts"] {
+                                                let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
+                                                if candidate.exists() {
+                                                    if let Ok(bytes) = std::fs::read(&candidate) {
+                                                        let _ = std::fs::write(&candidate, bytes);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            let mut st = d.lock();
+                                            st.build_lines.push(format!("[weapp-shadow lazy] 已按需激活分包: {}", pkg));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let body = format!("{{\"ok\":true,\"package\":\"{}\"}}", activated_pkg);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+}
+
+fn ensure_lazy_assets(project: &MiniProgramProject) -> Result<(PathBuf, PathBuf)> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let dir = PathBuf::from(home).join(".weapp-shadow");
+    std::fs::create_dir_all(&dir)?;
+
+    let stub_path = dir.join("lazy-stub.js");
+    let stub_code = r#"
+const React = require('react');
+const { View, Text } = require('@tarojs/components');
+module.exports = function WeappShadowLazyStub() {
+  React.useEffect(function () {
+    try {
+      const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : [];
+      const cur = pages[pages.length - 1];
+      const route = cur && cur.route ? cur.route : '';
+      if (route && typeof wx !== 'undefined' && wx.request) {
+        wx.request({
+          url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
+          method: 'GET'
+        });
+      }
+    } catch (_) {}
+  }, []);
+  return React.createElement(
+    View,
+    { style: { padding: '160rpx 40rpx', textAlign: 'center', color: '#07c160', fontSize: '30rpx' } },
+    React.createElement(Text, null, '⚡ WeApp Shadow 正在按需编译本分包，请稍候...')
+  );
+};
+"#;
+    std::fs::write(&stub_path, stub_code.trim_start())?;
+
+    let cfg_path = dir.join("lazy-config.json");
+    let sub_roots: Vec<String> = project.sub_packages.iter().map(|s| s.root.clone()).collect();
+    let cfg_json = serde_json::json!({
+        "subPackages": sub_roots,
+        "active": []
+    });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json)?)?;
+    Ok((stub_path, cfg_path))
 }
 
 fn ensure_turbo_hook_script() -> Result<PathBuf> {
@@ -212,6 +333,41 @@ function patchWebpackConfig(cfg) {
     if (count > 0 && !process.__weappShadowLogged) {
       process.__weappShadowLogged = true;
       console.log('[weapp-shadow turbo] 已用 Rust swc-loader 替换 ' + count + ' 处 babel-loader');
+    }
+  }
+
+  // On-demand lazy subpackage compilation (--lazy)
+  if (process.env.WEAPP_SHADOW_LAZY === '1') {
+    const fs = require('fs');
+    const stubPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-stub.js');
+    const cfgPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
+    if (fs.existsSync(stubPath) && fs.existsSync(cfgPath)) {
+      cfg.plugins = cfg.plugins || [];
+      cfg.plugins.push({
+        apply(compiler) {
+          compiler.hooks.normalModuleFactory.tap('WeappShadowLazyPlugin', (nmf) => {
+            nmf.hooks.beforeResolve.tap('WeappShadowLazyPlugin', (resolveData) => {
+              if (!resolveData || !resolveData.request) return;
+              try {
+                const lazyCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+                const subs = lazyCfg.subPackages || [];
+                const active = new Set(lazyCfg.active || []);
+                const req = String(resolveData.request).replace(/\\/g, '/');
+                const ctx = String(resolveData.context || '').replace(/\\/g, '/');
+                const full = req.startsWith('/') ? req : (ctx + '/' + req);
+                for (const sub of subs) {
+                  if (active.has(sub)) continue;
+                  if (full.includes('/src/' + sub + '/') && !full.endsWith('.config.js') && !full.endsWith('.config.ts')) {
+                    resolveData.request = stubPath;
+                    return;
+                  }
+                }
+              } catch (_) {}
+            });
+          });
+        }
+      });
+      console.log('[weapp-shadow lazy] 已开启按需分包懒编译（主包与 TabBar 正常编译，未访问分包自动占位）');
     }
   }
 }
@@ -852,9 +1008,15 @@ async fn main() -> Result<()> {
             c
         };
 
-        if args.fast {
+        if args.fast || args.lazy {
             child_cmd.env("UV_THREADPOOL_SIZE", threads.to_string());
             child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
+            if args.lazy {
+                if let Ok((_, cfg_path)) = ensure_lazy_assets(&project) {
+                    spawn_lazy_activation_server(Arc::clone(&project), cfg_path, Arc::clone(&dash));
+                }
+                child_cmd.env("WEAPP_SHADOW_LAZY", "1");
+            }
             if let Ok(hook_path) = ensure_turbo_hook_script() {
                 let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
                 let require_flag = format!("--require {}", hook_path.display());

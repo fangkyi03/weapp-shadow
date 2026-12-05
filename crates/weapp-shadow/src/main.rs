@@ -521,7 +521,21 @@ fn open_in_wechat_devtools(shadow_root: &Path) {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
-                std::thread::sleep(Duration::from_millis(800));
+                // Wait until WeChat DevTools fully exits (up to 4s) before reopening
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let still_running = Command::new("pgrep")
+                        .args(["-f", "wechatwebdevtools.app"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !still_running {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
             }
             let _ = Command::new(cli)
                 .arg("open")

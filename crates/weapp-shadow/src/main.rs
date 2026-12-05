@@ -30,7 +30,7 @@ use weapp_core::{MiniProgramProject, ShadowSync, WatcherConfig, WatcherHandle};
 )]
 struct Args {
     /// 防抖合并窗口（毫秒）
-    #[arg(long, default_value_t = 250)]
+    #[arg(long, default_value_t = 600)]
     debounce_ms: u64,
 
     /// 仅打印镜像路径并退出
@@ -41,17 +41,33 @@ struct Args {
     #[arg(short = 'c', long, default_value_t = false)]
     clean_ide_cache: bool,
 
+    /// 关闭默认清理 IDE 缓存（ws 快捷模式下有效）
+    #[arg(long, default_value_t = false)]
+    no_clean: bool,
+
     /// 自动拉起微信开发者工具打开 dist-shadow
     #[arg(short = 'o', long, default_value_t = false)]
     open: bool,
+
+    /// 关闭默认自动拉起 IDE（ws 快捷模式下有效）
+    #[arg(long, default_value_t = false)]
+    no_open: bool,
 
     /// 零风险 Turbo 加速模式（运行时自动注入 Rust SWC + 轻量 SourceMap）
     #[arg(short = 'f', long, default_value_t = false)]
     fast: bool,
 
+    /// 关闭默认 Turbo 加速（ws 快捷模式下有效）
+    #[arg(long, default_value_t = false)]
+    no_fast: bool,
+
     /// 按需分包懒编译模式（主包与 TabBar 正常编译，未访问分包先用占位壳顶替，点到再编）
     #[arg(short = 'l', long, default_value_t = false)]
     lazy: bool,
+
+    /// 关闭默认按需分包懒编译（ws 快捷模式下有效）
+    #[arg(long, default_value_t = false)]
+    no_lazy: bool,
 
     /// 显示底层详细调试日志
     #[arg(short, long, default_value_t = false)]
@@ -978,7 +994,19 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    // When invoked as `ws <cmd...>`, enable all optimizations by default (-f -l -c -o)
+    let invoked_as_ws = std::env::args()
+        .next()
+        .and_then(|p| Path::new(&p).file_stem().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("ws")))
+        .unwrap_or(false);
+    if invoked_as_ws && !args.rest.is_empty() && !args.print_path_only {
+        if !args.no_fast { args.fast = true; }
+        if !args.no_lazy { args.lazy = true; }
+        if !args.no_clean { args.clean_ide_cache = true; }
+        if !args.no_open { args.open = true; }
+    }
 
     if args.verbose {
         tracing_subscriber::fmt()

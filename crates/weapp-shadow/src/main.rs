@@ -240,11 +240,30 @@ module.exports = function weappShadowLazyLoader(source) {
     std::fs::write(&loader_path, loader_code.trim_start())?;
 
     let cfg_path = dir.join("lazy-config.json");
+    let proj_key = project.project_dir.to_string_lossy().to_string();
     let mut sub_pages = Vec::new();
-    let mut initial_active = Vec::new();
+    let mut initial_active: Vec<String> = Vec::new();
+
+    // Preserve previously activated subpackages for this project across restarts
+    if let Ok(existing_txt) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(existing_json) = serde_json::from_str::<serde_json::Value>(&existing_txt) {
+            if existing_json.get("project").and_then(|v| v.as_str()) == Some(proj_key.as_str()) {
+                if let Some(arr) = existing_json.get("active").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            if !initial_active.contains(&s.to_string()) {
+                                initial_active.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for sp in &project.sub_packages {
         // Keep AsyncPackage active from startup so TabBar async components render immediately
-        if sp.root.contains("AsyncPackage") {
+        if sp.root.contains("AsyncPackage") && !initial_active.contains(&sp.root) {
             initial_active.push(sp.root.clone());
         }
         for p in &sp.pages {
@@ -255,6 +274,7 @@ module.exports = function weappShadowLazyLoader(source) {
         }
     }
     let cfg_json = serde_json::json!({
+        "project": proj_key,
         "subPages": sub_pages,
         "active": initial_active
     });

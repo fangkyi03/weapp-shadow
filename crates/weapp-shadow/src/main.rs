@@ -70,6 +70,7 @@ struct DashboardState {
     build_start: Option<std::time::Instant>,
     first_compile_secs: Option<f64>,
     last_hot_compile: String,
+    sync_seq: u64,
     total_raw_events: usize,
     total_synced: usize,
     last_sync_ms: u64,
@@ -104,16 +105,19 @@ fn spawn_lazy_activation_server(
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let mut activated_pkg = String::new();
+                let mut body = String::new();
                 if let Some(first_line) = req.lines().next() {
                     if let Some(path_part) = first_line.split_whitespace().nth(1) {
-                        if let Some(q_idx) = path_part.find("page=") {
+                        if path_part.starts_with("/status") {
+                            let seq = d.lock().sync_seq;
+                            body = format!("{{\"ok\":true,\"sync_seq\":{}}}", seq);
+                        } else if let Some(q_idx) = path_part.find("page=") {
                             let raw_page = &path_part[q_idx + 5..];
                             let raw_page = raw_page.split('&').next().unwrap_or(raw_page);
                             let page = raw_page.replace("%2F", "/").replace("%2f", "/");
                             let pkg = proj.resolve_package_for_rel_path(&page);
+                            let base_seq = d.lock().sync_seq;
                             if pkg != "__main__" {
-                                activated_pkg = pkg.clone();
                                 if let Ok(txt) = std::fs::read_to_string(&cfg_p) {
                                     if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&txt) {
                                         let mut changed = false;
@@ -128,7 +132,6 @@ fn spawn_lazy_activation_server(
                                                 &cfg_p,
                                                 serde_json::to_string_pretty(&json).unwrap_or_default(),
                                             );
-                                            // Touch the real page file in src/ (which Webpack actively watches!) so lazy-loader re-runs
                                             let mut touched = false;
                                             for ext in ["jsx", "tsx", "js", "ts"] {
                                                 let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
@@ -149,10 +152,13 @@ fn spawn_lazy_activation_server(
                                     }
                                 }
                             }
+                            body = format!("{{\"ok\":true,\"package\":\"{}\",\"base_seq\":{}}}", pkg, base_seq);
                         }
                     }
                 }
-                let body = format!("{{\"ok\":true,\"package\":\"{}\"}}", activated_pkg);
+                if body.is_empty() {
+                    body = "{\"ok\":true}".to_string();
+                }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
@@ -182,24 +188,37 @@ import React from 'react';
 import { View, Text } from '@tarojs/components';
 export default function WeappShadowLazyStub() {
   React.useEffect(() => {
+    let timer = null;
     try {
       const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : [];
       const cur = pages[pages.length - 1];
       const route = cur && cur.route ? cur.route : '';
-      if (route && typeof wx !== 'undefined') {
-        try {
-          const opts = (cur && cur.options) || {};
-          const qs = Object.keys(opts).map(k => k + '=' + encodeURIComponent(opts[k])).join('&');
-          wx.setStorageSync('__WEAPP_SHADOW_PENDING_URL__', '/' + route + (qs ? '?' + qs : ''));
-        } catch (_) {}
-        if (wx.request) {
-          wx.request({
-            url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
-            method: 'GET'
-          });
-        }
+      const opts = (cur && cur.options) || {};
+      const qs = Object.keys(opts).map(k => k + '=' + encodeURIComponent(opts[k])).join('&');
+      const fullUrl = '/' + route + (qs ? '?' + qs : '');
+      if (route && typeof wx !== 'undefined' && wx.request) {
+        wx.request({
+          url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
+          method: 'GET',
+          success(res) {
+            const baseSeq = (res && res.data && typeof res.data.base_seq === 'number') ? res.data.base_seq : 0;
+            timer = setInterval(() => {
+              wx.request({
+                url: 'http://127.0.0.1:3721/status',
+                method: 'GET',
+                success(st) {
+                  if (st && st.data && st.data.sync_seq > baseSeq) {
+                    clearInterval(timer);
+                    wx.redirectTo({ url: fullUrl });
+                  }
+                }
+              });
+            }, 400);
+          }
+        });
       }
     } catch (_) {}
+    return () => { if (timer) clearInterval(timer); };
   }, []);
   return React.createElement(
     View,
@@ -212,10 +231,6 @@ export default function WeappShadowLazyStub() {
 module.exports = function weappShadowLazyLoader(source) {
   const cfgPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
   const rp = String(this.resourcePath || '').replace(/\\/g, '/');
-  // Auto-restore pending lazy route after WeChat DevTools reloads app
-  if (rp.endsWith('/src/app.jsx') || rp.endsWith('/src/app.tsx') || rp.endsWith('/src/app.js')) {
-    return source + `\n;setTimeout(function(){try{if(typeof wx!=='undefined'&&wx.getStorageSync){var u=wx.getStorageSync('__WEAPP_SHADOW_PENDING_URL__');if(u){wx.removeStorageSync('__WEAPP_SHADOW_PENDING_URL__');wx.navigateTo({url:u});}}}catch(_){}},600);\n`;
-  }
   if (!rp.includes('/src/') || rp.endsWith('.config.js') || rp.endsWith('.config.ts')) {
     return source;
   }
@@ -1061,6 +1076,7 @@ async fn main() -> Result<()> {
             let synced_total = s.copied_files + s.removed_files;
             if synced_total > 0 {
                 let mut st = dash_watch.lock();
+                st.sync_seq += 1;
                 st.total_raw_events += diff.raw_events;
                 st.total_synced += synced_total;
                 st.last_sync_ms = s.elapsed_ms;

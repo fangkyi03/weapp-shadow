@@ -194,6 +194,11 @@ function patchWebpackConfig(cfg) {
   // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
   cfg.performance = false;
   if (cfg.mode === 'development') {
+    // Pure in-memory cache keeps node_modules parsed in RAM across hot-reloads without triggering Taro disk-cache base.wxml bug
+    cfg.cache = { type: 'memory', maxGenerations: Infinity };
+    cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
+      ignored: [/dist-shadow/, /node_modules[\\/](?!biz-micro-services-ui)/]
+    });
     cfg.optimization = Object.assign({}, cfg.optimization || {}, {
       usedExports: false,
       sideEffects: false,

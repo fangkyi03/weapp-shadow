@@ -128,8 +128,23 @@ fn spawn_lazy_activation_server(
                                                 &cfg_p,
                                                 serde_json::to_string_pretty(&json).unwrap_or_default(),
                                             );
+                                            // Touch the real page file in src/ (which Webpack actively watches!) so lazy-loader re-runs
+                                            let mut touched = false;
+                                            for ext in ["jsx", "tsx", "js", "ts"] {
+                                                let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
+                                                if candidate.exists() {
+                                                    if let Ok(bytes) = std::fs::read(&candidate) {
+                                                        let _ = std::fs::write(&candidate, bytes);
+                                                        touched = true;
+                                                    }
+                                                    break;
+                                                }
+                                            }
                                             let mut st = d.lock();
-                                            st.build_lines.push(format!("[weapp-shadow lazy] 已按需激活分包: {} (Webpack 正在增量编译...)", pkg));
+                                            st.build_lines.push(format!(
+                                                "[weapp-shadow lazy] 已按需激活分包: {} (touch={}, Webpack 增量编译中...)",
+                                                pkg, touched
+                                            ));
                                         }
                                     }
                                 }

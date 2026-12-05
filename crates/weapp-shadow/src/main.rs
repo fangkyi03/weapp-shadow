@@ -128,19 +128,8 @@ fn spawn_lazy_activation_server(
                                                 &cfg_p,
                                                 serde_json::to_string_pretty(&json).unwrap_or_default(),
                                             );
-                                            // Touch lazy-stub.js (which Webpack is actively watching!) to trigger immediate rebuild
-                                            if let Some(dir) = cfg_p.parent() {
-                                                let stub_p = dir.join("lazy-stub.js");
-                                                if let Ok(mut stub_txt) = std::fs::read_to_string(&stub_p) {
-                                                    if let Some(idx) = stub_txt.find("\n// __trigger__:") {
-                                                        stub_txt.truncate(idx);
-                                                    }
-                                                    stub_txt.push_str(&format!("\n// __trigger__: {}", now_hms()));
-                                                    let _ = std::fs::write(&stub_p, stub_txt);
-                                                }
-                                            }
                                             let mut st = d.lock();
-                                            st.build_lines.push(format!("[weapp-shadow lazy] 已按需激活分包: {} (正在触发增量编译...)", pkg));
+                                            st.build_lines.push(format!("[weapp-shadow lazy] 已按需激活分包: {} (Webpack 正在增量编译...)", pkg));
                                         }
                                     }
                                 }
@@ -167,12 +156,17 @@ fn ensure_lazy_assets(project: &MiniProgramProject) -> Result<(PathBuf, PathBuf)
     let dir = PathBuf::from(home).join(".weapp-shadow");
     std::fs::create_dir_all(&dir)?;
 
-    let stub_path = dir.join("lazy-stub.js");
-    let stub_code = r#"
-const React = require('react');
-const { View, Text } = require('@tarojs/components');
-module.exports = function WeappShadowLazyStub() {
-  React.useEffect(function () {
+    let loader_path = dir.join("lazy-loader.cjs");
+    let loader_code = r#"
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const STUB_CODE = `
+import React from 'react';
+import { View, Text } from '@tarojs/components';
+export default function WeappShadowLazyStub() {
+  React.useEffect(() => {
     try {
       const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : [];
       const cur = pages[pages.length - 1];
@@ -190,18 +184,56 @@ module.exports = function WeappShadowLazyStub() {
     { style: { padding: '160rpx 40rpx', textAlign: 'center', color: '#07c160', fontSize: '30rpx' } },
     React.createElement(Text, null, '⚡ WeApp Shadow 正在按需编译本分包，请稍候...')
   );
+}
+`;
+
+module.exports = function weappShadowLazyLoader(source) {
+  const cfgPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
+  const rp = String(this.resourcePath || '').replace(/\\/g, '/');
+  if (!rp.includes('/src/') || rp.endsWith('.config.js') || rp.endsWith('.config.ts')) {
+    return source;
+  }
+  try {
+    const lazyCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const subPages = lazyCfg.subPages || [];
+    const active = new Set(lazyCfg.active || []);
+    for (const item of subPages) {
+      if (active.has(item.root)) continue;
+      if (rp.endsWith('/src/' + item.page + '.jsx') ||
+          rp.endsWith('/src/' + item.page + '.tsx') ||
+          rp.endsWith('/src/' + item.page + '.js') ||
+          rp.endsWith('/src/' + item.page + '.ts')) {
+        this.addDependency(cfgPath);
+        return STUB_CODE;
+      }
+    }
+  } catch (_) {}
+  return source;
 };
 "#;
-    std::fs::write(&stub_path, stub_code.trim_start())?;
+    std::fs::write(&loader_path, loader_code.trim_start())?;
 
     let cfg_path = dir.join("lazy-config.json");
-    let sub_roots: Vec<String> = project.sub_packages.iter().map(|s| s.root.clone()).collect();
+    let mut sub_pages = Vec::new();
+    let mut initial_active = Vec::new();
+    for sp in &project.sub_packages {
+        // Keep AsyncPackage active from startup so TabBar async components render immediately
+        if sp.root.contains("AsyncPackage") {
+            initial_active.push(sp.root.clone());
+        }
+        for p in &sp.pages {
+            sub_pages.push(serde_json::json!({
+                "root": sp.root,
+                "page": format!("{}/{}", sp.root, p)
+            }));
+        }
+    }
     let cfg_json = serde_json::json!({
-        "subPackages": sub_roots,
-        "active": []
+        "subPages": sub_pages,
+        "active": initial_active
     });
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json)?)?;
-    Ok((stub_path, cfg_path))
+    Ok((loader_path, cfg_path))
 }
 
 fn ensure_turbo_hook_script() -> Result<PathBuf> {
@@ -343,41 +375,17 @@ function patchWebpackConfig(cfg) {
     }
   }
 
-  // On-demand lazy subpackage compilation (--lazy)
+  // On-demand lazy subpackage compilation (--lazy) via native Webpack loader + addDependency
   if (process.env.WEAPP_SHADOW_LAZY === '1') {
     const fs = require('fs');
-    const stubPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-stub.js');
-    const cfgPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
-    if (fs.existsSync(stubPath) && fs.existsSync(cfgPath)) {
-      cfg.plugins = cfg.plugins || [];
-      cfg.plugins.push({
-        apply(compiler) {
-          compiler.hooks.normalModuleFactory.tap('WeappShadowLazyPlugin', (nmf) => {
-            nmf.hooks.beforeResolve.tap('WeappShadowLazyPlugin', (resolveData) => {
-              if (!resolveData || !resolveData.request) return;
-              // ONLY stub Taro page entries (issuer is empty or taro-loader), NEVER stub normal JS/service imports
-              const issuer = (resolveData.contextInfo && resolveData.contextInfo.issuer) || '';
-              if (issuer && !issuer.includes('taro-loader')) return;
-              try {
-                const lazyCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-                const subs = lazyCfg.subPackages || [];
-                const active = new Set(lazyCfg.active || []);
-                const req = String(resolveData.request).replace(/\\/g, '/');
-                const ctx = String(resolveData.context || '').replace(/\\/g, '/');
-                const full = req.startsWith('/') ? req : (ctx + '/' + req);
-                for (const sub of subs) {
-                  if (active.has(sub)) continue;
-                  if (full.includes('/src/' + sub + '/') && !full.endsWith('.config.js') && !full.endsWith('.config.ts')) {
-                    resolveData.request = stubPath;
-                    return;
-                  }
-                }
-              } catch (_) {}
-            });
-          });
-        }
+    const loaderPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-loader.cjs');
+    if (fs.existsSync(loaderPath) && cfg.module && Array.isArray(cfg.module.rules)) {
+      cfg.module.rules.push({
+        test: /\.[tj]sx?$/i,
+        enforce: 'pre',
+        use: [loaderPath]
       });
-      console.log('[weapp-shadow lazy] 已开启按需分包懒编译（主包与 TabBar 正常编译，未访问分包自动占位）');
+      console.log('[weapp-shadow lazy] 已挂载按需分包懒编译 Loader（主包与 AsyncPackage 正常编译）');
     }
   }
 }

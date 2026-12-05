@@ -197,7 +197,7 @@ function patchWebpackConfig(cfg) {
     // Pure in-memory cache keeps node_modules parsed in RAM across hot-reloads without triggering Taro disk-cache base.wxml bug
     cfg.cache = { type: 'memory', maxGenerations: Infinity };
     cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
-      ignored: [/dist-shadow/, /node_modules[\\/](?!biz-micro-services-ui)/]
+      ignored: /(?:dist-shadow|node_modules[\\/](?!biz-micro-services-ui))/
     });
     cfg.optimization = Object.assign({}, cfg.optimization || {}, {
       usedExports: false,

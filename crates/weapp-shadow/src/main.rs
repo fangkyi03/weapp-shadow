@@ -148,23 +148,25 @@ fn spawn_lazy_activation_server(
                                                 &cfg_p,
                                                 serde_json::to_string_pretty(&json).unwrap_or_default(),
                                             );
-                                            let mut touched = false;
-                                            for ext in ["jsx", "tsx", "js", "ts"] {
-                                                let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
-                                                if candidate.exists() {
-                                                    if let Ok(bytes) = std::fs::read(&candidate) {
-                                                        let _ = std::fs::write(&candidate, bytes);
-                                                        touched = true;
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                            let mut st = d.lock();
-                                            st.build_lines.push(format!(
-                                                "[weapp-shadow lazy] 已按需激活分包: {} (touch={}, Webpack 增量编译中...)",
-                                                pkg, touched
-                                            ));
                                         }
+                                        // Always touch the requested page file in src/ (even if subpackage was already in active,
+                                        // another page in the same subpackage may still be cached as stub in Webpack memory)
+                                        let mut touched = false;
+                                        for ext in ["jsx", "tsx", "js", "ts"] {
+                                            let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
+                                            if candidate.exists() {
+                                                if let Ok(bytes) = std::fs::read(&candidate) {
+                                                    let _ = std::fs::write(&candidate, bytes);
+                                                    touched = true;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        let mut st = d.lock();
+                                        st.build_lines.push(format!(
+                                            "[weapp-shadow lazy] 已按需激活页面: {} (分包: {}, touch={})",
+                                            page, pkg, touched
+                                        ));
                                     }
                                 }
                             }

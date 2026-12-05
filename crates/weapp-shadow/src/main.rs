@@ -69,6 +69,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_lazy: bool,
 
+    /// 清空已记住的按需分包列表（~/.weapp-shadow/lazy-config.json）
+    #[arg(short = 'r', long, default_value_t = false)]
+    reset: bool,
+
     /// 显示底层详细调试日志
     #[arg(short, long, default_value_t = false)]
     verbose: bool,
@@ -1014,6 +1018,17 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
             .init();
+    }
+
+    if args.reset {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            let cfg = PathBuf::from(home).join(".weapp-shadow/lazy-config.json");
+            let _ = std::fs::remove_file(&cfg);
+        }
+        println!("  \x1b[92m✓\x1b[0m \x1b[32m已清空按需分包记忆缓存 (~/.weapp-shadow/lazy-config.json)\x1b[0m");
+        if args.rest.is_empty() && !args.clean_ide_cache {
+            return Ok(());
+        }
     }
 
     if args.clean_ide_cache {

@@ -251,7 +251,7 @@ export default function WeappShadowLazyStub() {
 `;
 
 module.exports = function weappShadowLazyLoader(source) {
-  const cfgPath = path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
+  const cfgPath = process.env.WEAPP_SHADOW_LAZY_CFG || path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
   const rp = String(this.resourcePath || '').replace(/\\/g, '/');
   if (!rp.includes('/src/') || rp.endsWith('.config.js') || rp.endsWith('.config.ts')) {
     return source;
@@ -276,8 +276,9 @@ module.exports = function weappShadowLazyLoader(source) {
 "#;
     std::fs::write(&loader_path, loader_code.trim_start())?;
 
-    let cfg_path = dir.join("lazy-config.json");
     let proj_key = project.project_dir.to_string_lossy().to_string();
+    let proj_hash = blake3::hash(proj_key.as_bytes()).to_hex().to_string();
+    let cfg_path = dir.join(format!("lazy-{}.json", &proj_hash[..8]));
     let mut sub_pages = Vec::new();
     let mut initial_active: Vec<String> = Vec::new();
 
@@ -1135,6 +1136,7 @@ async fn main() -> Result<()> {
             child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
             if args.lazy {
                 if let Ok((_, cfg_path)) = ensure_lazy_assets(&project) {
+                    child_cmd.env("WEAPP_SHADOW_LAZY_CFG", &cfg_path);
                     spawn_lazy_activation_server(Arc::clone(&project), cfg_path, Arc::clone(&dash));
                 }
                 child_cmd.env("WEAPP_SHADOW_LAZY", "1");

@@ -225,6 +225,11 @@ export default function WeappShadowLazyStub() {
       const qs = Object.keys(opts).map(k => k + '=' + encodeURIComponent(opts[k])).join('&');
       const fullUrl = '/' + route + (qs ? '?' + qs : '');
       if (route && typeof wx !== 'undefined' && wx.request) {
+        try {
+          if (wx.setStorageSync) {
+            wx.setStorageSync('__WEAPP_SHADOW_PENDING_ROUTE__', { url: fullUrl, ts: Date.now() });
+          }
+        } catch (_) {}
         wx.request({
           url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
           method: 'GET',
@@ -237,6 +242,7 @@ export default function WeappShadowLazyStub() {
                 success(st) {
                   if (st && st.data && st.data.sync_seq > baseSeq) {
                     clearInterval(timer);
+                    try { if (wx.removeStorageSync) wx.removeStorageSync('__WEAPP_SHADOW_PENDING_ROUTE__'); } catch (_) {}
                     wx.redirectTo({ url: fullUrl });
                   }
                 }
@@ -283,11 +289,37 @@ function loadLazyConfig(cfgPath) {
   }
 }
 
+const RESTORE_SNIPPET = `
+;(function __weappShadowRestorePendingRoute() {
+  try {
+    if (typeof wx === 'undefined' || !wx.getStorageSync) return;
+    const pending = wx.getStorageSync('__WEAPP_SHADOW_PENDING_ROUTE__');
+    if (pending && pending.url && (Date.now() - pending.ts) < 30000) {
+      wx.removeStorageSync('__WEAPP_SHADOW_PENDING_ROUTE__');
+      setTimeout(function () {
+        wx.navigateTo({
+          url: pending.url,
+          fail: function () {
+            wx.redirectTo({
+              url: pending.url,
+              fail: function () { wx.switchTab({ url: pending.url }); }
+            });
+          }
+        });
+      }, 350);
+    }
+  } catch (_) {}
+})();
+`;
+
 module.exports = function weappShadowLazyLoader(source) {
   const cfgPath = process.env.WEAPP_SHADOW_LAZY_CFG || path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
   const rp = String(this.resourcePath || '').replace(/\\/g, '/');
   if (!rp.includes('/src/') || rp.endsWith('.config.js') || rp.endsWith('.config.ts')) {
     return source;
+  }
+  if (/\/src\/app\.[tj]sx?$/i.test(rp)) {
+    return source + '\n' + RESTORE_SNIPPET;
   }
   const cfg = loadLazyConfig(cfgPath);
   if (!cfg || cfg.pageSet.size === 0) return source;

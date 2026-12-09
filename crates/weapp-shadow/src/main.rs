@@ -451,7 +451,7 @@ function makeSwcUse(swcLoaderPath) {
         transform: { react: { runtime: 'automatic' } },
         target: 'es2017'
       },
-      sourceMaps: true
+      sourceMaps: false
     }
   };
 }
@@ -600,16 +600,28 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
   return patched;
 }
 
-function patchWebpackConfig(cfg) {
+function patchWebpackConfig(cfg, webpackLib) {
   if (!cfg || typeof cfg !== 'object') return;
   if (Array.isArray(cfg)) {
-    cfg.forEach(patchWebpackConfig);
+    cfg.forEach((c) => patchWebpackConfig(c, webpackLib));
     return;
   }
 
   const isDev = cfg.mode === 'development' || process.env.NODE_ENV === 'development';
+  let usedScopedSourceMap = false;
   if (isDev && process.env.WEAPP_SHADOW_NO_SOURCEMAP === '1') {
     cfg.devtool = false;
+  } else if (isDev && webpackLib && webpackLib.SourceMapDevToolPlugin && Array.isArray(cfg.plugins)) {
+    cfg.devtool = false;
+    cfg.plugins.push(
+      new webpackLib.SourceMapDevToolPlugin({
+        filename: '[file].map',
+        columns: false,
+        module: false,
+        exclude: [/(?:^|\/)(?:vendors|taro|runtime|common)\.js$/, /\.wxss$/, /\.css$/]
+      })
+    );
+    usedScopedSourceMap = true;
   } else if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
     cfg.devtool = 'cheap-source-map';
   }
@@ -660,7 +672,8 @@ function patchWebpackConfig(cfg) {
       if (stats.dedupedBabel > 0) parts.push('去重 Babel ' + stats.dedupedBabel + ' 处');
       if (stats.threaded > 0) parts.push('thread-loader ' + stats.threaded + ' 处');
       if (stats.postcssStripped > 0) parts.push('跳过 autoprefixer ' + stats.postcssStripped + ' 处');
-      if (isDev && cfg.devtool === false) parts.push('devtool:false');
+      if (usedScopedSourceMap) parts.push('仅业务SourceMap');
+      else if (isDev && cfg.devtool === false) parts.push('devtool:false');
       if (isDev && cfg.cache && cfg.cache.type === 'filesystem') parts.push('磁盘缓存');
       if (parts.length > 0) {
         console.log('[weapp-shadow turbo] ' + parts.join(' | '));
@@ -716,7 +729,7 @@ Module._load = function (request, parent, isMain) {
       apply(target, thisArg, argArray) {
         try {
           if (argArray && argArray[0]) {
-            patchWebpackConfig(argArray[0]);
+            patchWebpackConfig(argArray[0], exported);
           }
         } catch (_) {}
         return Reflect.apply(target, thisArg, argArray);

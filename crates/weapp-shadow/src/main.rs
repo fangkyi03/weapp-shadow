@@ -391,10 +391,14 @@ function resolveThreadLoader() {
 
 function makeThreadUse(threadLoaderPath) {
   const cpus = os.cpus().length || 4;
+  const isWin = process.platform === 'win32';
+  const workers = isWin
+    ? Math.min(Math.max(Math.floor(cpus / 2), 2), 4)
+    : Math.min(Math.max(cpus - 2, 2), 6);
   return {
     loader: threadLoaderPath,
     options: {
-      workers: Math.min(Math.max(cpus - 2, 2), 6),
+      workers,
       workerParallelJobs: 50,
       poolTimeout: Infinity
     }
@@ -1398,7 +1402,12 @@ async fn main() -> Result<()> {
             }
             if let Ok(hook_path) = ensure_turbo_hook_script() {
                 let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
-                let require_flag = format!("--require {}", hook_path.display());
+                let hook_str = hook_path.to_string_lossy().replace('\\', "/");
+                let require_flag = if hook_str.contains(' ') {
+                    format!("--require \"{}\"", hook_str)
+                } else {
+                    format!("--require {}", hook_str)
+                };
                 let new_opts = if existing.is_empty() {
                     require_flag
                 } else {
@@ -1529,17 +1538,34 @@ async fn main() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut last_usage_check = std::time::Instant::now() - Duration::from_secs(2);
-    let mut cached_usage = self_resource_usage();
-    let mut cached_ide_usage = wechat_ide_resource_usage();
+    // Poll resource usage in a background thread so Windows `tasklist` / macOS `ps` never blocks TUI or steals CPU
+    let usage_cache = Arc::new(Mutex::new((
+        "轻量运行中".to_string(),
+        "检测中...".to_string(),
+    )));
+    let usage_cache_bg = Arc::clone(&usage_cache);
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        let poll_interval = Duration::from_secs(4);
+        #[cfg(not(target_os = "windows"))]
+        let poll_interval = Duration::from_secs(2);
+        loop {
+            let u = self_resource_usage();
+            let ide_u = wechat_ide_resource_usage();
+            {
+                let mut guard = usage_cache_bg.lock();
+                *guard = (u, ide_u);
+            }
+            std::thread::sleep(poll_interval);
+        }
+    });
     let mut child_exited_early = false;
 
     loop {
-        if last_usage_check.elapsed() >= Duration::from_secs(1) {
-            cached_usage = self_resource_usage();
-            cached_ide_usage = wechat_ide_resource_usage();
-            last_usage_check = std::time::Instant::now();
-        }
+        let (cached_usage, cached_ide_usage) = {
+            let guard = usage_cache.lock();
+            (guard.0.clone(), guard.1.clone())
+        };
 
         {
             let mut st = dash.lock();

@@ -248,14 +248,28 @@ fn ensure_parent_gitignore(shadow_root: &Path) {
 }
 
 fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool> {
-    let src_bytes = fs::read(src)?;
-    if dst.exists() {
-        if let Ok(dst_bytes) = fs::read(dst) {
-            if blake3::hash(&src_bytes) == blake3::hash(&dst_bytes) {
-                return Ok(false);
+    let src_meta = fs::metadata(src)?;
+    if let Ok(dst_meta) = fs::metadata(dst) {
+        if src_meta.len() == dst_meta.len() {
+            if let (Ok(sm), Ok(dm)) = (src_meta.modified(), dst_meta.modified()) {
+                if sm <= dm {
+                    return Ok(false);
+                }
             }
+            let src_bytes = fs::read(src)?;
+            if let Ok(dst_bytes) = fs::read(dst) {
+                if blake3::hash(&src_bytes) == blake3::hash(&dst_bytes) {
+                    return Ok(false);
+                }
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(dst, src_bytes)?;
+            return Ok(true);
         }
     }
+    let src_bytes = fs::read(src)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -381,6 +381,10 @@ function resolveSwcLoader() {
 }
 
 function resolveThreadLoader() {
+  // On Windows, thread-loader worker IPC + Defender scanning often stalls or slows down builds
+  if (process.platform === 'win32' && process.env.WEAPP_SHADOW_WIN_THREAD !== '1') {
+    return null;
+  }
   const globalSwc = path.join(os.homedir(), '.weapp-shadow', 'swc', 'node_modules');
   try {
     return require.resolve('thread-loader', { paths: [process.cwd(), globalSwc] });

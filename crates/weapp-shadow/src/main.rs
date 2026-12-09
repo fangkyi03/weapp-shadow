@@ -608,7 +608,7 @@ function patchWebpackConfig(cfg) {
   }
 
   const isDev = cfg.mode === 'development' || process.env.NODE_ENV === 'development';
-  if (isDev && process.env.WEAPP_SHADOW_SOURCEMAP !== '1') {
+  if (isDev && process.env.WEAPP_SHADOW_NO_SOURCEMAP === '1') {
     cfg.devtool = false;
   } else if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
     cfg.devtool = 'cheap-source-map';

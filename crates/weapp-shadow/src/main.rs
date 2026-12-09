@@ -250,27 +250,46 @@ export default function WeappShadowLazyStub() {
 }
 `;
 
+let cachedCfg = null;
+let cachedCfgMtime = 0;
+
+function loadLazyConfig(cfgPath) {
+  try {
+    const stat = fs.statSync(cfgPath);
+    if (cachedCfg && stat.mtimeMs === cachedCfgMtime) {
+      return cachedCfg;
+    }
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const subPages = parsed.subPages || [];
+    const active = new Set(parsed.active || []);
+    const pageSet = new Set();
+    for (const item of subPages) {
+      if (!active.has(item.root)) {
+        pageSet.add('/src/' + item.page);
+      }
+    }
+    cachedCfg = { pageSet };
+    cachedCfgMtime = stat.mtimeMs;
+    return cachedCfg;
+  } catch (_) {
+    return null;
+  }
+}
+
 module.exports = function weappShadowLazyLoader(source) {
   const cfgPath = process.env.WEAPP_SHADOW_LAZY_CFG || path.join(os.homedir(), '.weapp-shadow', 'lazy-config.json');
   const rp = String(this.resourcePath || '').replace(/\\/g, '/');
   if (!rp.includes('/src/') || rp.endsWith('.config.js') || rp.endsWith('.config.ts')) {
     return source;
   }
-  try {
-    const lazyCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    const subPages = lazyCfg.subPages || [];
-    const active = new Set(lazyCfg.active || []);
-    for (const item of subPages) {
-      if (active.has(item.root)) continue;
-      if (rp.endsWith('/src/' + item.page + '.jsx') ||
-          rp.endsWith('/src/' + item.page + '.tsx') ||
-          rp.endsWith('/src/' + item.page + '.js') ||
-          rp.endsWith('/src/' + item.page + '.ts')) {
-        this.addDependency(cfgPath);
-        return STUB_CODE;
-      }
-    }
-  } catch (_) {}
+  const cfg = loadLazyConfig(cfgPath);
+  if (!cfg || cfg.pageSet.size === 0) return source;
+  const noExt = rp.replace(/\.[tj]sx?$/i, '');
+  const srcIdx = noExt.indexOf('/src/');
+  if (srcIdx !== -1 && cfg.pageSet.has(noExt.slice(srcIdx))) {
+    this.addDependency(cfgPath);
+    return STUB_CODE;
+  }
   return source;
 };
 "#;
@@ -281,6 +300,23 @@ module.exports = function weappShadowLazyLoader(source) {
     let cfg_path = dir.join(format!("lazy-{}.json", &proj_hash[..8]));
     let mut sub_pages = Vec::new();
     let mut initial_active: Vec<String> = Vec::new();
+
+    // Restore previously activated subpackages for this project (cleared only via -r / --reset)
+    let valid_roots: std::collections::HashSet<&str> =
+        project.sub_packages.iter().map(|sp| sp.root.as_str()).collect();
+    if let Ok(existing_txt) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(existing_json) = serde_json::from_str::<serde_json::Value>(&existing_txt) {
+            if let Some(arr) = existing_json.get("active").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(root) = v.as_str() {
+                        if valid_roots.contains(root) && !initial_active.iter().any(|r| r == root) {
+                            initial_active.push(root.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for sp in &project.sub_packages {
         // Keep async subpackages active from startup so TabBar async components render immediately
@@ -310,6 +346,25 @@ fn ensure_turbo_hook_script() -> Result<PathBuf> {
     let dir = PathBuf::from(home).join(".weapp-shadow");
     std::fs::create_dir_all(&dir)?;
     let hook_path = dir.join("turbo-hook.cjs");
+    let linaria_fast_path = dir.join("linaria-fast-loader.cjs");
+    let linaria_fast_script = r#"
+module.exports = function weappShadowLinariaFastLoader(source, inputSourceMap) {
+  if (typeof source === 'string' && !source.includes('linaria')) {
+    return this.callback(null, source, inputSourceMap);
+  }
+  const realPath = global.__weappShadowRealLinariaLoader;
+  if (!realPath) {
+    return this.callback(null, source, inputSourceMap);
+  }
+  const mod = require(realPath);
+  const realLoader = typeof mod === 'function' ? mod : mod && mod.default;
+  if (typeof realLoader !== 'function') {
+    return this.callback(null, source, inputSourceMap);
+  }
+  return realLoader.call(this, source, inputSourceMap);
+};
+"#;
+    std::fs::write(&linaria_fast_path, linaria_fast_script.trim_start())?;
     let script = r#"
 const Module = require('module');
 const os = require('os');
@@ -440,9 +495,13 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
       let hasBabel = false;
       let babelIdx = -1;
       let hasThread = false;
+      let hasEsbuild = false;
       for (let i = 0; i < rule.use.length; i++) {
         const u = rule.use[i];
         const loaderName = typeof u === 'string' ? u : (u && u.loader);
+        if (loaderName && String(loaderName).includes('esbuild-loader')) {
+          hasEsbuild = true;
+        }
         if (loaderName && String(loaderName).includes('thread-loader')) {
           hasThread = true;
         }
@@ -452,11 +511,34 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
           if (babelIdx === -1) babelIdx = i;
           patched++;
         }
+        // Fast-skip @linaria/webpack5-loader for files that don't mention 'linaria'
+        if (isDev && loaderName && String(loaderName).includes('linaria')) {
+          const fastLinariaPath = path.join(os.homedir(), '.weapp-shadow', 'linaria-fast-loader.cjs');
+          try {
+            global.__weappShadowRealLinariaLoader = require.resolve(String(loaderName), { paths: [process.cwd()] });
+          } catch (_) {
+            global.__weappShadowRealLinariaLoader = String(loaderName);
+          }
+          if (typeof u === 'string') {
+            rule.use[i] = { loader: fastLinariaPath, options: { sourceMap: false } };
+          } else if (u && typeof u === 'object') {
+            u.loader = fastLinariaPath;
+            u.options = Object.assign({}, u.options || {}, { sourceMap: false });
+          }
+          stats.linariaFast++;
+        }
+        // Disable CSS/PostCSS sourceMaps in dev mode (keep sass/less sourceMap if resolve-url-loader is present)
+        if (isDev && loaderName && /(?:css-loader|postcss-loader)/.test(String(loaderName))) {
+          if (u && typeof u === 'object' && u.options && typeof u.options === 'object') {
+            u.options.sourceMap = false;
+          }
+        }
         // 3. In dev mode, strip autoprefixer from postcss-loader (WeChat MiniProgram uses fixed WebView/Chromium)
         if (isDev && loaderName && String(loaderName).includes('postcss-loader')) {
           stats.postcssStripped += stripAutoprefixerFromPostcss(u);
         }
       }
+      // Keep esbuild-loader + babel-loader intact (babel.config.js may contain required plugins like babel-plugin-import/decorators)
       // Attach thread-loader right before babel-loader ONLY if no linaria loader comes after it
       if (isDev && hasBabel && !hasThread && threadLoaderPath && babelIdx >= 0) {
         let hasLinariaAfter = false;
@@ -521,40 +603,88 @@ function patchWebpackConfig(cfg) {
     return;
   }
 
-  if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
+  const isDev = cfg.mode === 'development' || process.env.NODE_ENV === 'development';
+  if (isDev && process.env.WEAPP_SHADOW_SOURCEMAP !== '1') {
+    cfg.devtool = false;
+  } else if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
     cfg.devtool = 'cheap-source-map';
   }
   // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
   cfg.performance = false;
-  if (cfg.mode === 'development') {
-    // Pure in-memory cache keeps node_modules parsed in RAM across hot-reloads without triggering Taro disk-cache base.wxml bug
-    cfg.cache = { type: 'memory', maxGenerations: Infinity };
+  if (isDev) {
+    if (process.env.WEAPP_SHADOW_FS_CACHE === '1') {
+      const fs = require('fs');
+      const crypto = require('crypto');
+      const projHash = crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
+      const cacheDir = path.join(os.homedir(), '.weapp-shadow', 'webpack-cache', projHash);
+      const buildDeps = [];
+      for (const rel of ['package.json', 'config/index.js', 'config/dev.js', 'src/app.config.js', 'src/app.config.ts']) {
+        const p = path.join(process.cwd(), rel);
+        if (fs.existsSync(p)) buildDeps.push(p);
+      }
+      cfg.cache = {
+        type: 'filesystem',
+        cacheDirectory: cacheDir,
+        version: 'ws-v3-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
+        compression: false,
+        buildDependencies: buildDeps.length > 0 ? { config: buildDeps } : undefined
+      };
+    } else {
+      cfg.cache = { type: 'memory', maxGenerations: Infinity };
+    }
     cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
       ignored: /(?:dist-shadow|[\\/]node_modules[\\/])/
     });
     cfg.optimization = Object.assign({}, cfg.optimization || {}, {
+      minimize: false,
       usedExports: false,
       sideEffects: false,
       removeAvailableModules: false,
       removeEmptyChunks: false
     });
   }
-  const isDev = cfg.mode === 'development';
   const swcLoaderPath = resolveSwcLoader();
   const threadLoaderPath = resolveThreadLoader();
   if (cfg.module && Array.isArray(cfg.module.rules)) {
-    const stats = { threaded: 0, postcssStripped: 0 };
+    const stats = { threaded: 0, postcssStripped: 0, linariaFast: 0, dedupedBabel: 0 };
     const count = replaceBabelWithSwc(cfg.module.rules, swcLoaderPath, threadLoaderPath, isDev, stats);
-    if ((count > 0 || stats.postcssStripped > 0) && !process.__weappShadowLogged) {
+    if ((count > 0 || stats.postcssStripped > 0 || stats.linariaFast > 0) && !process.__weappShadowLogged) {
       process.__weappShadowLogged = true;
       const parts = [];
       if (swcLoaderPath && count > 0) parts.push('SWC 加速 ' + count + ' 处');
-      if (stats.threaded > 0) parts.push('thread-loader 多进程 ' + stats.threaded + ' 处');
-      if (stats.postcssStripped > 0) parts.push('已跳过 ' + stats.postcssStripped + ' 处 autoprefixer');
+      if (stats.linariaFast > 0) parts.push('Linaria 快速跳过 ' + stats.linariaFast + ' 处');
+      if (stats.dedupedBabel > 0) parts.push('去重 Babel ' + stats.dedupedBabel + ' 处');
+      if (stats.threaded > 0) parts.push('thread-loader ' + stats.threaded + ' 处');
+      if (stats.postcssStripped > 0) parts.push('跳过 autoprefixer ' + stats.postcssStripped + ' 处');
+      if (isDev && cfg.devtool === false) parts.push('devtool:false');
+      if (isDev && cfg.cache && cfg.cache.type === 'filesystem') parts.push('磁盘缓存');
       if (parts.length > 0) {
         console.log('[weapp-shadow turbo] ' + parts.join(' | '));
       }
     }
+  }
+  // Lightweight phase timing plugin
+  if (Array.isArray(cfg.plugins)) {
+    cfg.plugins.push({
+      apply(compiler) {
+        let tCompile = 0, tFinish = 0, tEmit = 0;
+        compiler.hooks.compile.tap('WeappShadowTiming', () => { tCompile = Date.now(); tFinish = 0; tEmit = 0; });
+        compiler.hooks.compilation.tap('WeappShadowTiming', (compilation) => {
+          compilation.hooks.finishModules.tap('WeappShadowTiming', () => { tFinish = Date.now(); });
+        });
+        compiler.hooks.emit.tap('WeappShadowTiming', () => { tEmit = Date.now(); });
+        compiler.hooks.done.tap('WeappShadowTiming', () => {
+          const now = Date.now();
+          if (tCompile > 0) {
+            const buildS = tFinish > tCompile ? ((tFinish - tCompile) / 1000).toFixed(2) : '?';
+            const sealS = tEmit > tFinish && tFinish > 0 ? ((tEmit - tFinish) / 1000).toFixed(2) : '?';
+            const emitS = tEmit > 0 ? ((now - tEmit) / 1000).toFixed(2) : '?';
+            const totalS = ((now - tCompile) / 1000).toFixed(2);
+            console.log(`[weapp-shadow timing] build=${buildS}s | seal=${sealS}s | emit=${emitS}s | total=${totalS}s`);
+          }
+        });
+      }
+    });
   }
 
   // On-demand lazy subpackage compilation (--lazy) via native Webpack loader + addDependency
@@ -1121,10 +1251,20 @@ async fn main() -> Result<()> {
 
     if args.reset {
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            let cfg = PathBuf::from(home).join(".weapp-shadow/lazy-config.json");
-            let _ = std::fs::remove_file(&cfg);
+            let base = PathBuf::from(home).join(".weapp-shadow");
+            let _ = std::fs::remove_file(base.join("lazy-config.json"));
+            let _ = std::fs::remove_dir_all(base.join("webpack-cache"));
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.starts_with("lazy-") && name.ends_with(".json") {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
         }
-        println!("  \x1b[92m✓\x1b[0m \x1b[32m已清空按需分包记忆缓存 (~/.weapp-shadow/lazy-config.json)\x1b[0m");
+        println!("  \x1b[92m✓\x1b[0m \x1b[32m已清空按需分包记忆与 Webpack 磁盘缓存 (~/.weapp-shadow/)\x1b[0m");
         if args.rest.is_empty() && !args.clean_ide_cache {
             return Ok(());
         }
@@ -1164,7 +1304,7 @@ async fn main() -> Result<()> {
     }
 
     let is_wrapper = wrapped_cmd.is_some();
-    let (shadow, stats) = ShadowSync::init(&project, &shadow_dir, true)?;
+    let (shadow, stats) = ShadowSync::init(&project, &shadow_dir, args.reset)?;
     let shadow_name = shadow
         .shadow_root
         .file_name()
@@ -1286,15 +1426,16 @@ async fn main() -> Result<()> {
                     if clean.is_empty() {
                         continue;
                     }
-                    let ready_hint = clean.contains("监听文件修改中")
-                        || clean.contains("compiled successfully")
+                    let ready_hint = clean.contains("[weapp-shadow timing]")
                         || clean.contains("Compiled successfully");
                     let should_open = {
                         let mut st = d.lock();
                         if st.build_lines.len() >= 2000 {
                             st.build_lines.drain(0..500);
                         }
-                        let hot_dur = if ready_hint {
+                        let hot_dur = if clean.contains("[weapp-shadow timing]") {
+                            clean.find("total=").map(|idx| clean[idx + 6..].trim().to_string())
+                        } else if ready_hint {
                             clean.find(" in ").map(|idx| clean[idx + 4..].trim().to_string())
                         } else {
                             None
@@ -1336,15 +1477,16 @@ async fn main() -> Result<()> {
                     if clean.is_empty() {
                         continue;
                     }
-                    let ready_hint = clean.contains("监听文件修改中")
-                        || clean.contains("compiled successfully")
+                    let ready_hint = clean.contains("[weapp-shadow timing]")
                         || clean.contains("Compiled successfully");
                     let should_open = {
                         let mut st = d.lock();
                         if st.build_lines.len() >= 2000 {
                             st.build_lines.drain(0..500);
                         }
-                        let hot_dur = if ready_hint {
+                        let hot_dur = if clean.contains("[weapp-shadow timing]") {
+                            clean.find("total=").map(|idx| clean[idx + 6..].trim().to_string())
+                        } else if ready_hint {
                             clean.find(" in ").map(|idx| clean[idx + 4..].trim().to_string())
                         } else {
                             None

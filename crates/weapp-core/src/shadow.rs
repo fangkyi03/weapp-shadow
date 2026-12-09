@@ -247,6 +247,31 @@ fn ensure_parent_gitignore(shadow_root: &Path) {
     let _ = fs::write(&gitignore, format!("{}{}{}\n", existing, prefix, entry));
 }
 
+fn is_static_asset(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "woff" | "woff2" | "ttf" | "eot" | "mp3" | "mp4" | "pdf")
+    )
+}
+
+fn sync_file_fast(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // For immutable static assets, use zero-copy hardlink (instant on NTFS & APFS, 0 extra disk space)
+    if is_static_asset(src) {
+        let _ = fs::remove_file(dst);
+        if fs::hard_link(src, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    // For code files, std::fs::copy uses APFS clonefile (CoW) on macOS and CopyFileExW on Windows
+    // without sharing the inode (preserving debounce isolation when Webpack overwrites dist/ in-place)
+    let _ = fs::remove_file(dst);
+    fs::copy(src, dst)?;
+    Ok(())
+}
+
 fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool> {
     let src_meta = fs::metadata(src)?;
     if let Ok(dst_meta) = fs::metadata(dst) {
@@ -262,17 +287,10 @@ fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool> {
                     return Ok(false);
                 }
             }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(dst, src_bytes)?;
+            sync_file_fast(src, dst)?;
             return Ok(true);
         }
     }
-    let src_bytes = fs::read(src)?;
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(dst, src_bytes)?;
+    sync_file_fast(src, dst)?;
     Ok(true)
 }

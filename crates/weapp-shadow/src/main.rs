@@ -141,10 +141,16 @@ fn spawn_lazy_activation_server(
                                 if let Ok(txt) = std::fs::read_to_string(&cfg_p) {
                                     if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&txt) {
                                         let mut changed = false;
-                                        if let Some(arr) = json.get_mut("active").and_then(|v| v.as_array_mut()) {
-                                            if !arr.iter().any(|v| v.as_str() == Some(pkg.as_str())) {
-                                                arr.push(serde_json::Value::String(pkg.clone()));
-                                                changed = true;
+                                        // Page-level activation: only activate the requested page, keeping sibling pages in the same subpackage lazy
+                                        if let Some(obj) = json.as_object_mut() {
+                                            let arr = obj
+                                                .entry("activePages")
+                                                .or_insert_with(|| serde_json::json!([]));
+                                            if let Some(a) = arr.as_array_mut() {
+                                                if !a.iter().any(|v| v.as_str() == Some(page.as_str())) {
+                                                    a.push(serde_json::Value::String(page.clone()));
+                                                    changed = true;
+                                                }
                                             }
                                         }
                                         if changed {
@@ -261,10 +267,11 @@ function loadLazyConfig(cfgPath) {
     }
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     const subPages = parsed.subPages || [];
-    const active = new Set(parsed.active || []);
+    const activeRoots = new Set(parsed.active || []);
+    const activePages = new Set(parsed.activePages || []);
     const pageSet = new Set();
     for (const item of subPages) {
-      if (!active.has(item.root)) {
+      if (!activeRoots.has(item.root) && !activePages.has(item.page)) {
         pageSet.add('/src/' + item.page);
       }
     }
@@ -300,8 +307,9 @@ module.exports = function weappShadowLazyLoader(source) {
     let cfg_path = dir.join(format!("lazy-{}.json", &proj_hash[..8]));
     let mut sub_pages = Vec::new();
     let mut initial_active: Vec<String> = Vec::new();
+    let mut initial_active_pages: Vec<String> = Vec::new();
 
-    // Restore previously activated subpackages for this project (cleared only via -r / --reset)
+    // Restore previously activated roots & pages for this project (cleared only via -r / --reset)
     let valid_roots: std::collections::HashSet<&str> =
         project.sub_packages.iter().map(|sp| sp.root.as_str()).collect();
     if let Ok(existing_txt) = std::fs::read_to_string(&cfg_path) {
@@ -311,6 +319,15 @@ module.exports = function weappShadowLazyLoader(source) {
                     if let Some(root) = v.as_str() {
                         if valid_roots.contains(root) && !initial_active.iter().any(|r| r == root) {
                             initial_active.push(root.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = existing_json.get("activePages").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(p) = v.as_str() {
+                        if !initial_active_pages.iter().any(|x| x == p) {
+                            initial_active_pages.push(p.to_string());
                         }
                     }
                 }
@@ -333,7 +350,8 @@ module.exports = function weappShadowLazyLoader(source) {
     let cfg_json = serde_json::json!({
         "project": proj_key,
         "subPages": sub_pages,
-        "active": initial_active
+        "active": initial_active,
+        "activePages": initial_active_pages
     });
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json)?)?;
     Ok((loader_path, cfg_path))
@@ -632,10 +650,12 @@ function patchWebpackConfig(cfg, webpackLib) {
   // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
   cfg.performance = false;
   if (isDev) {
-    if (process.env.WEAPP_SHADOW_FS_CACHE === '1') {
-      const fs = require('fs');
-      const crypto = require('crypto');
-      const projHash = crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
+    const fs = require('fs');
+    const crypto = require('crypto');
+    const projHash = crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
+    if (process.env.WEAPP_SHADOW_NO_CACHE === '1') {
+      cfg.cache = { type: 'memory', maxGenerations: Infinity };
+    } else {
       const cacheDir = path.join(os.homedir(), '.weapp-shadow', 'webpack-cache', projHash);
       const buildDeps = [];
       for (const rel of ['package.json', 'config/index.js', 'config/dev.js', 'src/app.config.js', 'src/app.config.ts']) {
@@ -645,12 +665,36 @@ function patchWebpackConfig(cfg, webpackLib) {
       cfg.cache = {
         type: 'filesystem',
         cacheDirectory: cacheDir,
-        version: 'ws-v3-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
+        version: 'ws-v4-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
         compression: false,
         buildDependencies: buildDeps.length > 0 ? { config: buildDeps } : undefined
       };
-    } else {
-      cfg.cache = { type: 'memory', maxGenerations: Infinity };
+      // Guard against Taro 3.x filesystem-cache bug that emits broken `="{{i.}}"` in base.wxml on 2nd run
+      if (Array.isArray(cfg.plugins)) {
+        const backupDir = path.join(os.homedir(), '.weapp-shadow', 'base-wxml');
+        const backupFile = path.join(backupDir, projHash + '.wxml');
+        cfg.plugins.push({
+          apply(compiler) {
+            compiler.hooks.afterEmit.tap('WeappShadowBaseWxmlGuard', (compilation) => {
+              try {
+                const outPath = (compiler.options && compiler.options.output && compiler.options.output.path) || path.join(process.cwd(), 'dist');
+                const baseWxml = path.join(outPath, 'base.wxml');
+                if (!fs.existsSync(baseWxml)) return;
+                const content = fs.readFileSync(baseWxml, 'utf8');
+                if (content.includes('="{{i.}}"')) {
+                  if (fs.existsSync(backupFile)) {
+                    fs.copyFileSync(backupFile, baseWxml);
+                    console.log('[weapp-shadow cache] 已自动修复 Taro base.wxml 缓存残缺');
+                  }
+                } else if (content.length > 200) {
+                  fs.mkdirSync(backupDir, { recursive: true });
+                  fs.writeFileSync(backupFile, content, 'utf8');
+                }
+              } catch (_) {}
+            });
+          }
+        });
+      }
     }
     cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
       ignored: /(?:dist-shadow|[\\/]node_modules[\\/])/
@@ -1248,6 +1292,90 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
     frame.render_widget(footer, chunks[2]);
 }
 
+fn run_doctor() {
+    println!("\n  \x1b[92m⚡ WeApp Shadow 环境体检 (ws doctor)\x1b[0m\n");
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    println!("  [系统] OS={} ({}) · CPU={} 线程", std::env::consts::OS, std::env::consts::ARCH, threads);
+
+    // 1. Node.js version & memory
+    let node_ver = Command::new("node")
+        .arg("-v")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    match node_ver {
+        Some(v) => println!("  \x1b[92m✓\x1b[0m Node.js: {}", v),
+        None => println!("  \x1b[91m✕\x1b[0m Node.js: 未检测到 node 命令"),
+    }
+    let node_opts = std::env::var("NODE_OPTIONS").unwrap_or_default();
+    if node_opts.contains("max-old-space-size") {
+        println!("  \x1b[92m✓\x1b[0m NODE_OPTIONS: {}", node_opts);
+    } else {
+        println!("  \x1b[93m!\x1b[0m NODE_OPTIONS 未设置 --max-old-space-size（大项目建议设为 4096 或 8192）");
+    }
+
+    // 2. swc-loader check
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let ws_home = PathBuf::from(&home).join(".weapp-shadow");
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let has_swc = cwd.join("node_modules/swc-loader").exists()
+        || ws_home.join("swc/node_modules/swc-loader").exists();
+    if has_swc {
+        println!("  \x1b[92m✓\x1b[0m Rust SWC (swc-loader): 已就绪");
+    } else {
+        println!("  \x1b[93m!\x1b[0m Rust SWC (swc-loader): 未安装（建议执行以下命令安装到全局加速 node_modules 转译）");
+        println!("      mkdir -p \"{}\" && npm --prefix \"{}\" install swc-loader @swc/core", ws_home.join("swc").display(), ws_home.join("swc").display());
+    }
+
+    // 3. WeChat DevTools CLI check
+    #[cfg(target_os = "macos")]
+    {
+        let cli = "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
+        if Path::new(cli).exists() {
+            println!("  \x1b[92m✓\x1b[0m 微信开发者工具 CLI: 已找到");
+        } else {
+            println!("  \x1b[93m!\x1b[0m 微信开发者工具 CLI: 未在 /Applications 找到");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = [
+            r"C:\Program Files (x86)\Tencent\微信web开发者工具\cli.bat",
+            r"C:\Program Files\Tencent\微信web开发者工具\cli.bat",
+        ];
+        if let Some(cli) = candidates.iter().find(|p| Path::new(p).exists()) {
+            println!("  \x1b[92m✓\x1b[0m 微信开发者工具 CLI: {}", cli);
+        } else {
+            println!("  \x1b[93m!\x1b[0m 微信开发者工具 CLI: 未在默认安装路径找到");
+        }
+        // Windows Defender exclusion check & one-liner
+        println!("  \x1b[93m!\x1b[0m Windows 提速必做：将项目目录与 .weapp-shadow 加入 Windows Defender 排除项（管理员 PowerShell）：");
+        println!(
+            "      Add-MpPreference -ExclusionPath \"{}\", \"{}\"",
+            cwd.display(),
+            ws_home.display()
+        );
+    }
+
+    // 4. Project cache & lazy status
+    let proj_key = cwd.to_string_lossy().to_string();
+    let proj_hash = blake3::hash(proj_key.as_bytes()).to_hex().to_string();
+    let lazy_cfg = ws_home.join(format!("lazy-{}.json", &proj_hash[..8]));
+    if let Ok(txt) = std::fs::read_to_string(&lazy_cfg) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&txt) {
+            let roots = json.get("active").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let pages = json.get("activePages").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            println!("  \x1b[92m✓\x1b[0m 当前项目懒编译记忆: {} 个常驻分包 + {} 个已激活单页（ws -r 可清空）", roots, pages);
+        }
+    } else {
+        println!("  \x1b[92m✓\x1b[0m 当前项目懒编译记忆: 干净状态");
+    }
+    println!();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
@@ -1257,7 +1385,8 @@ async fn main() -> Result<()> {
         .next()
         .and_then(|p| Path::new(&p).file_stem().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("ws")))
         .unwrap_or(false);
-    if invoked_as_ws && !args.rest.is_empty() && !args.print_path_only {
+    let is_doctor = args.rest.first().map(|s| s.as_str()) == Some("doctor");
+    if invoked_as_ws && !args.rest.is_empty() && !args.print_path_only && !is_doctor {
         if !args.no_fast { args.fast = true; }
         if !args.no_lazy { args.lazy = true; }
         if !args.no_clean { args.clean_ide_cache = true; }
@@ -1275,6 +1404,7 @@ async fn main() -> Result<()> {
             let base = PathBuf::from(home).join(".weapp-shadow");
             let _ = std::fs::remove_file(base.join("lazy-config.json"));
             let _ = std::fs::remove_dir_all(base.join("webpack-cache"));
+            let _ = std::fs::remove_dir_all(base.join("base-wxml"));
             if let Ok(entries) = std::fs::read_dir(&base) {
                 for entry in entries.flatten() {
                     if let Some(name) = entry.file_name().to_str() {
@@ -1302,8 +1432,13 @@ async fn main() -> Result<()> {
         }
     }
 
+    if args.rest.first().map(|s| s.as_str()) == Some("doctor") {
+        run_doctor();
+        return Ok(());
+    }
+
     if args.rest.is_empty() {
-        bail!("请传入项目路径或要执行的构建命令（或使用 -c 清理缓存）");
+        bail!("请传入项目路径或要执行的构建命令（或使用 -c 清理缓存 / doctor 环境体检）");
     }
 
     let (project_path, wrapped_cmd): (PathBuf, Option<(String, Vec<String>)>) =

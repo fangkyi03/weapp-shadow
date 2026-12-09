@@ -87,6 +87,7 @@ struct DashboardState {
     shadow_name: String,
     init_files: usize,
     turbo_status: String,
+    lazy_info: String,
     build_start: Option<std::time::Instant>,
     first_compile_secs: Option<f64>,
     last_hot_compile: String,
@@ -158,6 +159,31 @@ fn spawn_lazy_activation_server(
                                                 &cfg_p,
                                                 serde_json::to_string_pretty(&json).unwrap_or_default(),
                                             );
+                                            let total_sp = json.get("subPages").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                                            let active_roots: std::collections::HashSet<&str> = json
+                                                .get("active")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                                .unwrap_or_default();
+                                            let active_pages: std::collections::HashSet<&str> = json
+                                                .get("activePages")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                                .unwrap_or_default();
+                                            let active_cnt = json
+                                                .get("subPages")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter(|item| {
+                                                            let r = item.get("root").and_then(|x| x.as_str()).unwrap_or("");
+                                                            let p = item.get("page").and_then(|x| x.as_str()).unwrap_or("");
+                                                            active_roots.contains(r) || active_pages.contains(p)
+                                                        })
+                                                        .count()
+                                                })
+                                                .unwrap_or(0);
+                                            d.lock().lazy_info = format!("已激活 {}/{} 分包页", active_cnt, total_sp);
                                         }
                                         // Always touch the requested page file in src/ (even if subpackage was already in active,
                                         // another page in the same subpackage may still be cached as stub in Webpack memory)
@@ -198,7 +224,7 @@ fn spawn_lazy_activation_server(
     });
 }
 
-fn ensure_lazy_assets(project: &MiniProgramProject) -> Result<(PathBuf, PathBuf)> {
+fn ensure_lazy_assets(project: &MiniProgramProject) -> Result<(PathBuf, PathBuf, usize, usize)> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
@@ -379,6 +405,15 @@ module.exports = function weappShadowLazyLoader(source) {
             }));
         }
     }
+    let total_sub_pages = sub_pages.len();
+    let active_sub_pages = sub_pages
+        .iter()
+        .filter(|item| {
+            let r = item.get("root").and_then(|x| x.as_str()).unwrap_or("");
+            let p = item.get("page").and_then(|x| x.as_str()).unwrap_or("");
+            initial_active.iter().any(|x| x == r) || initial_active_pages.iter().any(|x| x == p)
+        })
+        .count();
     let cfg_json = serde_json::json!({
         "project": proj_key,
         "subPages": sub_pages,
@@ -386,7 +421,7 @@ module.exports = function weappShadowLazyLoader(source) {
         "activePages": initial_active_pages
     });
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json)?)?;
-    Ok((loader_path, cfg_path))
+    Ok((loader_path, cfg_path, active_sub_pages, total_sub_pages))
 }
 
 fn ensure_turbo_hook_script() -> Result<PathBuf> {
@@ -1181,13 +1216,19 @@ fn render_tui(frame: &mut ratatui::Frame, state: &mut DashboardState, usage: &st
         ])
         .split(inner_top);
 
-    let info_line = Line::from(vec![
+    let mut info_spans = vec![
         Span::styled(" 镜像: ", green),
         Span::styled(format!("./{}", state.shadow_name), bright),
         Span::styled(format!(" ({}文件)  ", state.init_files), dim),
         Span::styled("占用: ", green),
         Span::styled(usage.to_string(), bright),
-    ]);
+    ];
+    if !state.lazy_info.is_empty() {
+        info_spans.push(Span::styled("  |  ", dim));
+        info_spans.push(Span::styled("缓存页: ", green));
+        info_spans.push(Span::styled(state.lazy_info.clone(), bright));
+    }
+    let info_line = Line::from(info_spans);
     frame.render_widget(Paragraph::new(info_line), top_rows[0]);
 
     let blocked = state.total_raw_events.saturating_sub(state.total_synced);
@@ -1578,7 +1619,17 @@ async fn main() -> Result<()> {
             child_cmd.env("UV_THREADPOOL_SIZE", threads.to_string());
             child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
             if args.lazy {
-                if let Ok((_, cfg_path)) = ensure_lazy_assets(&project) {
+                if let Ok((_, cfg_path, active_cnt, total_cnt)) = ensure_lazy_assets(&project) {
+                    {
+                        let mut st = dash.lock();
+                        st.lazy_info = format!("已激活 {}/{} 分包页", active_cnt, total_cnt);
+                        st.build_lines.push(format!(
+                            "[weapp-shadow lazy] 当前缓存页面: 已激活 {}/{} 分包页（主包 {} 页，ws -r 可清空）",
+                            active_cnt,
+                            total_cnt,
+                            project.main_pages.len()
+                        ));
+                    }
                     child_cmd.env("WEAPP_SHADOW_LAZY_CFG", &cfg_path);
                     spawn_lazy_activation_server(Arc::clone(&project), cfg_path, Arc::clone(&dash));
                 }

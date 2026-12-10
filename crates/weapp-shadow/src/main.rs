@@ -1586,24 +1586,11 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(&watch_source_dir)?;
     }
 
-    // 如果命令行传入了 --appid，则覆盖主项目 project.config.json 中的 appid 并透传给 shadow 同步
+    // 如果命令行传入了 --appid，只通过环境变量透传给 shadow/dist 输出覆盖，不改源码根目录的 project.config.json
     if let Some(ref appid) = args.appid {
         let trimmed = appid.trim();
         if !trimmed.is_empty() {
             std::env::set_var("WEAPP_SHADOW_APPID", trimmed);
-            let cfg_path = project.project_dir.join("project.config.json");
-            if cfg_path.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if let Some(obj) = json.as_object_mut() {
-                            obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
-                        }
-                        if let Ok(pretty) = serde_json::to_string_pretty(&json) {
-                            let _ = std::fs::write(&cfg_path, pretty);
-                        }
-                    }
-                }
-            }
         }
     }
 

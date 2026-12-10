@@ -78,6 +78,29 @@ impl ShadowSync {
             }
             // Auto-optimize dist-shadow/project.private.config.json for lag-free WeChat DevTools
             ensure_optimized_private_config(&shadow_root);
+        } else if let Ok(override_appid) = std::env::var("WEAPP_SHADOW_APPID") {
+            // in-place dist 模式：仅覆盖 dist/project.config.json 中的 appid，不改源码根目录的 project.config.json
+            let trimmed = override_appid.trim();
+            if !trimmed.is_empty() {
+                let dist_cfg = shadow_root.join("project.config.json");
+                let src_cfg = if dist_cfg.exists() {
+                    dist_cfg.clone()
+                } else {
+                    project.project_dir.join("project.config.json")
+                };
+                if src_cfg.exists() {
+                    if let Ok(raw) = fs::read_to_string(&src_cfg) {
+                        if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            if let Some(obj) = json.as_object_mut() {
+                                obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
+                            }
+                            if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                                let _ = fs::write(&dist_cfg, pretty);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let mut copied_files = 0usize;

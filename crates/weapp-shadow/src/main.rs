@@ -73,6 +73,10 @@ struct Args {
     #[arg(short = 'r', long, default_value_t = false)]
     reset: bool,
 
+    /// 覆盖 project.config.json 中的 appid（例如测试环境 appid）
+    #[arg(long)]
+    appid: Option<String>,
+
     /// 显示底层详细调试日志
     #[arg(short, long, default_value_t = false)]
     verbose: bool,
@@ -1580,6 +1584,27 @@ async fn main() -> Result<()> {
 
     if !watch_source_dir.exists() {
         std::fs::create_dir_all(&watch_source_dir)?;
+    }
+
+    // 如果命令行传入了 --appid，则覆盖主项目 project.config.json 中的 appid 并透传给 shadow 同步
+    if let Some(ref appid) = args.appid {
+        let trimmed = appid.trim();
+        if !trimmed.is_empty() {
+            std::env::set_var("WEAPP_SHADOW_APPID", trimmed);
+            let cfg_path = project.project_dir.join("project.config.json");
+            if cfg_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = json.as_object_mut() {
+                            obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
+                        }
+                        if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                            let _ = std::fs::write(&cfg_path, pretty);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let (shadow, stats) = ShadowSync::init_with_source(&project, &watch_source_dir, &output_dir, args.reset)?;

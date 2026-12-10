@@ -59,6 +59,12 @@ impl ShadowSync {
                         if let Some(obj) = json.as_object_mut() {
                             obj.insert("miniprogramRoot".to_string(), serde_json::Value::String("./".to_string()));
                             obj.remove("srcMiniprogramRoot");
+                            if let Ok(override_appid) = std::env::var("WEAPP_SHADOW_APPID") {
+                                let trimmed = override_appid.trim();
+                                if !trimmed.is_empty() {
+                                    obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
+                                }
+                            }
                         }
                         if let Ok(pretty) = serde_json::to_string_pretty(&json) {
                             let _ = fs::write(shadow_root.join("project.config.json"), pretty);

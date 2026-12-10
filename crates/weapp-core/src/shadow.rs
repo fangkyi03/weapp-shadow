@@ -176,7 +176,35 @@ impl ShadowSync {
         ))
     }
 
-    /// Ensure every file currently in `source_miniprogram_dir` exists in `shadow_miniprogram_dir`.
+    /// 如果环境变量 WEAPP_SHADOW_APPID 非空，则覆写输出目录 project.config.json 中的 appid（不改源码根目录）
+fn apply_appid_override(shadow_root: &Path) {
+    let Ok(override_appid) = std::env::var("WEAPP_SHADOW_APPID") else {
+        return;
+    };
+    let trimmed = override_appid.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let cfg_path = shadow_root.join("project.config.json");
+    if !cfg_path.exists() {
+        return;
+    }
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let current = json.get("appid").and_then(|v| v.as_str()).unwrap_or("");
+            if current != trimmed {
+                if let Some(obj) = json.as_object_mut() {
+                    obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                    let _ = fs::write(&cfg_path, pretty);
+                }
+            }
+        }
+    }
+}
+
+/// Ensure every file currently in `source_miniprogram_dir` exists in `shadow_miniprogram_dir`.
     /// Guards against Taro CLI emptying `dist/` on startup before Webpack redirects output to temp.
     pub fn sync_missing(&self) -> usize {
         if !self.source_miniprogram_dir.exists() {
@@ -203,10 +231,12 @@ impl ShadowSync {
                 restored += 1;
             }
         }
+        Self::apply_appid_override(&self.shadow_root);
         restored
     }
 
     pub fn apply_batch(&self, diff: &FileBatchDiff) -> ShadowSyncStats {
+        Self::apply_appid_override(&self.shadow_root);
         let start = Instant::now();
         let mut copied_files = 0usize;
         let mut removed_files = 0usize;

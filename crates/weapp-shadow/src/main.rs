@@ -1586,11 +1586,26 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(&watch_source_dir)?;
     }
 
-    // 如果命令行传入了 --appid，只通过环境变量透传给 shadow/dist 输出覆盖，不改源码根目录的 project.config.json
+    // 如果命令行传入了 --appid，透传给 dist/dist-shadow 覆盖，并写入被 gitignore 的 project.private.config.json（绝不改源码 project.config.json）
     if let Some(ref appid) = args.appid {
         let trimmed = appid.trim();
         if !trimmed.is_empty() {
             std::env::set_var("WEAPP_SHADOW_APPID", trimmed);
+            let priv_cfg = project.project_dir.join("project.private.config.json");
+            let mut json = if priv_cfg.exists() {
+                std::fs::read_to_string(&priv_cfg)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .unwrap_or_else(|| serde_json::json!({}))
+            } else {
+                serde_json::json!({})
+            };
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
+            }
+            if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                let _ = std::fs::write(&priv_cfg, pretty);
+            }
         }
     }
 

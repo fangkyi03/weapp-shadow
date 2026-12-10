@@ -25,10 +25,20 @@ pub struct ShadowSyncStats {
 
 impl ShadowSync {
     pub fn init(project: &MiniProgramProject, shadow_root: impl AsRef<Path>, clean_first: bool) -> Result<(Self, ShadowSyncStats)> {
+        Self::init_with_source(project, &project.miniprogram_dir, shadow_root, clean_first)
+    }
+
+    pub fn init_with_source(
+        project: &MiniProgramProject,
+        source_miniprogram_dir: impl AsRef<Path>,
+        shadow_root: impl AsRef<Path>,
+        clean_first: bool,
+    ) -> Result<(Self, ShadowSyncStats)> {
         let start = Instant::now();
+        let source_miniprogram_dir = source_miniprogram_dir.as_ref().to_path_buf();
         let shadow_root = shadow_root.as_ref().to_path_buf();
-        // Flat structure: mirror dist/* directly into dist-shadow/ (matches opening dist/ directly)
         let shadow_miniprogram_dir = shadow_root.clone();
+        let is_in_place_dist = shadow_miniprogram_dir == project.miniprogram_dir;
 
         if clean_first && shadow_miniprogram_dir.exists() {
             let _ = fs::remove_dir_all(&shadow_miniprogram_dir);
@@ -37,72 +47,82 @@ impl ShadowSync {
         fs::create_dir_all(&shadow_miniprogram_dir)
             .with_context(|| format!("Failed to create shadow dir {:?}", shadow_miniprogram_dir))?;
 
-        // If parent directory is itself a git repo, auto-add shadow dir to its .gitignore
-        ensure_parent_gitignore(&shadow_root);
+        if is_in_place_dist {
+            // Auto-add temp build dir to parent .gitignore
+            ensure_parent_gitignore(&source_miniprogram_dir);
+        } else {
+            // If parent directory is itself a git repo, auto-add shadow dir to its .gitignore
+            ensure_parent_gitignore(&shadow_root);
 
-        // Sync project.config.json (with miniprogramRoot set to "./") and project.private.config.json
-        let src_cfg = project.project_dir.join("project.config.json");
-        if src_cfg.exists() {
-            if let Ok(raw) = fs::read_to_string(&src_cfg) {
-                if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(obj) = json.as_object_mut() {
-                        obj.insert("miniprogramRoot".to_string(), serde_json::Value::String("./".to_string()));
-                        obj.remove("srcMiniprogramRoot");
-                    }
-                    if let Ok(pretty) = serde_json::to_string_pretty(&json) {
-                        let _ = fs::write(shadow_root.join("project.config.json"), pretty);
+            // Sync project.config.json (with miniprogramRoot set to "./") and project.private.config.json
+            let src_cfg = project.project_dir.join("project.config.json");
+            if src_cfg.exists() {
+                if let Ok(raw) = fs::read_to_string(&src_cfg) {
+                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = json.as_object_mut() {
+                            obj.insert("miniprogramRoot".to_string(), serde_json::Value::String("./".to_string()));
+                            obj.remove("srcMiniprogramRoot");
+                        }
+                        if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                            let _ = fs::write(shadow_root.join("project.config.json"), pretty);
+                        }
                     }
                 }
             }
+            let src_priv = project.project_dir.join("project.private.config.json");
+            if src_priv.exists() {
+                let _ = copy_if_changed(&src_priv, &shadow_root.join("project.private.config.json"));
+            }
+            // Auto-optimize dist-shadow/project.private.config.json for lag-free WeChat DevTools
+            ensure_optimized_private_config(&shadow_root);
         }
-        let src_priv = project.project_dir.join("project.private.config.json");
-        if src_priv.exists() {
-            let _ = copy_if_changed(&src_priv, &shadow_root.join("project.private.config.json"));
-        }
-        // Auto-optimize dist-shadow/project.private.config.json for lag-free WeChat DevTools
-        ensure_optimized_private_config(&shadow_root);
 
         let mut copied_files = 0usize;
         let mut skipped_unchanged = 0usize;
         let mut valid_rel_paths = std::collections::HashSet::new();
 
-        for entry in WalkDir::new(&project.miniprogram_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let rel = match path.strip_prefix(&project.miniprogram_dir) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            if rel.to_string_lossy().ends_with(".DS_Store") {
-                continue;
-            }
-            valid_rel_paths.insert(rel.to_path_buf());
-            let dst = shadow_miniprogram_dir.join(rel);
-            if copy_if_changed(path, &dst)? {
-                copied_files += 1;
-            } else {
-                skipped_unchanged += 1;
+        if source_miniprogram_dir.exists() {
+            for entry in WalkDir::new(&source_miniprogram_dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let rel = match path.strip_prefix(&source_miniprogram_dir) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                if rel.to_string_lossy().ends_with(".DS_Store") {
+                    continue;
+                }
+                valid_rel_paths.insert(rel.to_path_buf());
+                let dst = shadow_miniprogram_dir.join(rel);
+                if copy_if_changed(path, &dst)? {
+                    copied_files += 1;
+                } else {
+                    skipped_unchanged += 1;
+                }
             }
         }
 
-        // Prune stale orphan files in shadow_miniprogram_dir that no longer exist in source dist/
+        // Prune stale orphan files in shadow_miniprogram_dir that no longer exist in source dir
+        // (skip pruning when source dir is initially empty so existing dist/ stays usable until first build)
         let mut removed_files = 0usize;
-        for entry in WalkDir::new(&shadow_miniprogram_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Ok(rel) = path.strip_prefix(&shadow_miniprogram_dir) {
-                if !valid_rel_paths.contains(rel) && fs::remove_file(path).is_ok() {
-                    removed_files += 1;
+        if !valid_rel_paths.is_empty() {
+            for entry in WalkDir::new(&shadow_miniprogram_dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(&shadow_miniprogram_dir) {
+                    if !valid_rel_paths.contains(rel) && fs::remove_file(path).is_ok() {
+                        removed_files += 1;
+                    }
                 }
             }
         }
@@ -124,10 +144,40 @@ impl ShadowSync {
                 shadow_root,
                 shadow_miniprogram_dir,
                 source_project_dir: project.project_dir.clone(),
-                source_miniprogram_dir: project.miniprogram_dir.clone(),
+                source_miniprogram_dir,
             },
             stats,
         ))
+    }
+
+    /// Ensure every file currently in `source_miniprogram_dir` exists in `shadow_miniprogram_dir`.
+    /// Guards against Taro CLI emptying `dist/` on startup before Webpack redirects output to temp.
+    pub fn sync_missing(&self) -> usize {
+        if !self.source_miniprogram_dir.exists() {
+            return 0;
+        }
+        let mut restored = 0usize;
+        for entry in WalkDir::new(&self.source_miniprogram_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&self.source_miniprogram_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy();
+            if rel_str.ends_with(".DS_Store") || rel_str.ends_with(".map") {
+                continue;
+            }
+            let dst = self.shadow_miniprogram_dir.join(rel);
+            if !dst.exists() && sync_file_fast(path, &dst).is_ok() {
+                restored += 1;
+            }
+        }
+        restored
     }
 
     pub fn apply_batch(&self, diff: &FileBatchDiff) -> ShadowSyncStats {

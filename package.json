@@ -1,0 +1,49 @@
+{
+  "name": "weapp-shadow",
+  "version": "0.4.13",
+  "description": "WeApp Shadow — 微信开发者工具防卡顿镜像代理与按需编译加速 CLI（支持 macOS & Windows）",
+  "license": "MIT",
+  "author": "WeApp Shadow",
+  "keywords": [
+    "wechat",
+    "miniprogram",
+    "weapp",
+    "taro",
+    "uni-app",
+    "devtools",
+    "hot-reload",
+    "rust",
+    "shadow"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fangkyi03/weapp-shadow.git"
+  },
+  "bin": {
+    "weapp-shadow": "./bin/cli.js",
+    "ws": "./bin/cli.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js",
+    "stage:local": "cargo build --release --bin weapp-shadow && node scripts/postinstall.js --stage-local",
+    "publish:npm": "npm publish --registry https://registry.npmjs.org --access public",
+    "publish:company": "test -n \"$COMPANY_NPM_REGISTRY\" && npm publish --registry \"$COMPANY_NPM_REGISTRY\" || (echo 'Please set COMPANY_NPM_REGISTRY env var' && exit 1)",
+    "publish:all": "npm run publish:company && npm run publish:npm"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "os": [
+    "darwin",
+    "win32"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ]
+}

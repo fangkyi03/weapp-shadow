@@ -65,6 +65,16 @@ pub struct WatcherHandle {
 
 impl WatcherHandle {
     pub fn start(project: Arc<MiniProgramProject>, config: WatcherConfig) -> Result<Self> {
+        let watch_dir = project.miniprogram_dir.clone();
+        Self::start_on_dir(project, watch_dir, None, config)
+    }
+
+    pub fn start_on_dir(
+        project: Arc<MiniProgramProject>,
+        watch_dir: PathBuf,
+        target_dir: Option<PathBuf>,
+        config: WatcherConfig,
+    ) -> Result<Self> {
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
         let (batch_tx, _) = broadcast::channel::<FileBatchDiff>(128);
         let metrics = Arc::new(Mutex::new(WatcherMetrics::default()));
@@ -77,18 +87,18 @@ impl WatcherHandle {
             }
         })?;
 
-        watcher.watch(&project.miniprogram_dir, RecursiveMode::Recursive)?;
+        watcher.watch(&watch_dir, RecursiveMode::Recursive)?;
         info!(
             "Started Rust file watcher on {:?} (debounce={}ms)",
-            project.miniprogram_dir, config.debounce_ms
+            watch_dir, config.debounce_ms
         );
 
         let batch_tx_clone = batch_tx.clone();
         let metrics_clone = Arc::clone(&metrics);
-        let root_dir = project.miniprogram_dir.clone();
+        let root_dir = watch_dir;
 
         tokio::spawn(async move {
-            let mut hash_cache: HashMap<String, String> = HashMap::new();
+            let mut hash_cache: HashMap<String, [u8; 32]> = HashMap::new();
             let mut batch_id: u64 = 0;
             let debounce = Duration::from_millis(config.debounce_ms);
 
@@ -116,9 +126,10 @@ impl WatcherHandle {
                     }
                 }
 
-                let diff = process_batch(
+                let diff = process_batch_with_target(
                     &project,
                     &root_dir,
+                    target_dir.as_deref(),
                     &config,
                     pending_paths,
                     raw_events,
@@ -167,7 +178,20 @@ pub fn process_batch(
     config: &WatcherConfig,
     pending_paths: HashSet<PathBuf>,
     raw_events: usize,
-    hash_cache: &mut HashMap<String, String>,
+    hash_cache: &mut HashMap<String, [u8; 32]>,
+    batch_id: &mut u64,
+) -> FileBatchDiff {
+    process_batch_with_target(project, root_dir, None, config, pending_paths, raw_events, hash_cache, batch_id)
+}
+
+pub fn process_batch_with_target(
+    project: &MiniProgramProject,
+    root_dir: &Path,
+    target_dir: Option<&Path>,
+    config: &WatcherConfig,
+    pending_paths: HashSet<PathBuf>,
+    raw_events: usize,
+    hash_cache: &mut HashMap<String, [u8; 32]>,
     batch_id: &mut u64,
 ) -> FileBatchDiff {
     *batch_id += 1;
@@ -217,8 +241,9 @@ pub fn process_batch(
         }
 
         if let Ok(bytes) = fs::read(&path) {
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            if hash_cache.get(&rel).map(|h| h == &hash).unwrap_or(false) {
+            let hash = *blake3::hash(&bytes).as_bytes();
+            let target_missing = target_dir.map(|td| !td.join(&rel).exists()).unwrap_or(false);
+            if !target_missing && hash_cache.get(&rel).map(|h| h == &hash).unwrap_or(false) {
                 skipped_unchanged += 1;
                 continue;
             }

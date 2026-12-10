@@ -30,7 +30,7 @@ use weapp_core::{MiniProgramProject, ShadowSync, WatcherConfig, WatcherHandle};
 )]
 struct Args {
     /// 防抖合并窗口（毫秒）
-    #[arg(long, default_value_t = 600)]
+    #[arg(long, default_value_t = 150)]
     debounce_ms: u64,
 
     /// 仅打印镜像路径并退出
@@ -108,15 +108,32 @@ fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
     Ok(canonical_project.join("dist-shadow"))
 }
 
-fn spawn_lazy_activation_server(
+fn deterministic_temp_dir(canonical_project: &Path) -> PathBuf {
+    canonical_project.join(".weapp-shadow-temp")
+}
+
+fn project_hash(project_dir: &Path) -> String {
+    let key = project_dir.to_string_lossy();
+    let h = blake3::hash(key.as_bytes()).to_hex().to_string();
+    h[..8].to_string()
+}
+
+async fn spawn_lazy_activation_server(
     project: Arc<MiniProgramProject>,
     cfg_path: PathBuf,
     dash: Arc<Mutex<DashboardState>>,
-) {
+) -> Option<u16> {
+    // Prefer a deterministic port per project (keeps Webpack disk cache valid across restarts),
+    // falling back to an OS-assigned free port if already in use.
+    let key = project.project_dir.to_string_lossy();
+    let hash_bytes = blake3::hash(key.as_bytes());
+    let preferred_port = 3721u16 + (u16::from_be_bytes([hash_bytes.as_bytes()[0], hash_bytes.as_bytes()[1]]) % 10000);
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port)).await {
+        Ok(l) => l,
+        Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?,
+    };
+    let port = listener.local_addr().ok()?.port();
     tokio::spawn(async move {
-        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:3721").await else {
-            return;
-        };
         while let Ok((mut stream, _)) = listener.accept().await {
             let proj = Arc::clone(&project);
             let cfg_p = cfg_path.clone();
@@ -138,72 +155,69 @@ fn spawn_lazy_activation_server(
                             let page = raw_page.replace("%2F", "/").replace("%2f", "/");
                             let pkg = proj.resolve_package_for_rel_path(&page);
                             let base_seq = d.lock().sync_seq;
-                            if pkg != "__main__" {
-                                if let Ok(txt) = std::fs::read_to_string(&cfg_p) {
-                                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&txt) {
-                                        let mut changed = false;
-                                        // Page-level activation: only activate the requested page, keeping sibling pages in the same subpackage lazy
-                                        if let Some(obj) = json.as_object_mut() {
-                                            let arr = obj
-                                                .entry("activePages")
-                                                .or_insert_with(|| serde_json::json!([]));
-                                            if let Some(a) = arr.as_array_mut() {
-                                                if !a.iter().any(|v| v.as_str() == Some(page.as_str())) {
-                                                    a.push(serde_json::Value::String(page.clone()));
-                                                    changed = true;
-                                                }
+                            if let Ok(txt) = std::fs::read_to_string(&cfg_p) {
+                                if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                    let mut changed = false;
+                                    // Page-level activation: only activate the requested page, keeping sibling pages in the same subpackage lazy
+                                    if let Some(obj) = json.as_object_mut() {
+                                        let arr = obj
+                                            .entry("activePages")
+                                            .or_insert_with(|| serde_json::json!([]));
+                                        if let Some(a) = arr.as_array_mut() {
+                                            if !a.iter().any(|v| v.as_str() == Some(page.as_str())) {
+                                                a.push(serde_json::Value::String(page.clone()));
+                                                changed = true;
                                             }
                                         }
-                                        if changed {
-                                            let _ = std::fs::write(
-                                                &cfg_p,
-                                                serde_json::to_string_pretty(&json).unwrap_or_default(),
-                                            );
-                                            let total_sp = json.get("subPages").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                                            let active_roots: std::collections::HashSet<&str> = json
-                                                .get("active")
-                                                .and_then(|v| v.as_array())
-                                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                                                .unwrap_or_default();
-                                            let active_pages: std::collections::HashSet<&str> = json
-                                                .get("activePages")
-                                                .and_then(|v| v.as_array())
-                                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                                                .unwrap_or_default();
-                                            let active_cnt = json
-                                                .get("subPages")
-                                                .and_then(|v| v.as_array())
-                                                .map(|a| {
-                                                    a.iter()
-                                                        .filter(|item| {
-                                                            let r = item.get("root").and_then(|x| x.as_str()).unwrap_or("");
-                                                            let p = item.get("page").and_then(|x| x.as_str()).unwrap_or("");
-                                                            active_roots.contains(r) || active_pages.contains(p)
-                                                        })
-                                                        .count()
-                                                })
-                                                .unwrap_or(0);
-                                            d.lock().lazy_info = format!("已激活 {}/{} 分包页", active_cnt, total_sp);
-                                        }
-                                        // Always touch the requested page file in src/ (even if subpackage was already in active,
-                                        // another page in the same subpackage may still be cached as stub in Webpack memory)
-                                        let mut touched = false;
-                                        for ext in ["jsx", "tsx", "js", "ts"] {
-                                            let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
-                                            if candidate.exists() {
-                                                if let Ok(bytes) = std::fs::read(&candidate) {
-                                                    let _ = std::fs::write(&candidate, bytes);
-                                                    touched = true;
-                                                }
-                                                break;
-                                            }
-                                        }
-                                        let mut st = d.lock();
-                                        st.build_lines.push(format!(
-                                            "[weapp-shadow lazy] 已按需激活页面: {} (分包: {}, touch={})",
-                                            page, pkg, touched
-                                        ));
                                     }
+                                    if changed {
+                                        let _ = std::fs::write(
+                                            &cfg_p,
+                                            serde_json::to_string_pretty(&json).unwrap_or_default(),
+                                        );
+                                        let total_sp = json.get("subPages").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                                        let active_roots: std::collections::HashSet<&str> = json
+                                            .get("active")
+                                            .and_then(|v| v.as_array())
+                                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                            .unwrap_or_default();
+                                        let active_pages: std::collections::HashSet<&str> = json
+                                            .get("activePages")
+                                            .and_then(|v| v.as_array())
+                                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                            .unwrap_or_default();
+                                        let active_cnt = json
+                                            .get("subPages")
+                                            .and_then(|v| v.as_array())
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter(|item| {
+                                                        let r = item.get("root").and_then(|x| x.as_str()).unwrap_or("");
+                                                        let p = item.get("page").and_then(|x| x.as_str()).unwrap_or("");
+                                                        active_roots.contains(r) || active_pages.contains(p)
+                                                    })
+                                                    .count()
+                                            })
+                                            .unwrap_or(0);
+                                        d.lock().lazy_info = format!("已激活 {}/{} 分包页", active_cnt, total_sp);
+                                    }
+                                    // Always touch the requested page file in src/
+                                    let mut touched = false;
+                                    for ext in ["jsx", "tsx", "js", "ts"] {
+                                        let candidate = proj.project_dir.join("src").join(format!("{}.{}", page, ext));
+                                        if candidate.exists() {
+                                            if let Ok(bytes) = std::fs::read(&candidate) {
+                                                let _ = std::fs::write(&candidate, bytes);
+                                                touched = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    let mut st = d.lock();
+                                    st.build_lines.push(format!(
+                                        "[weapp-shadow lazy] 已按需激活页面: {} (分包: {}, touch={})",
+                                        page, pkg, touched
+                                    ));
                                 }
                             }
                             body = format!("{{\"ok\":true,\"package\":\"{}\",\"base_seq\":{}}}", pkg, base_seq);
@@ -222,6 +236,7 @@ fn spawn_lazy_activation_server(
             });
         }
     });
+    Some(port)
 }
 
 fn ensure_lazy_assets(project: &MiniProgramProject) -> Result<(PathBuf, PathBuf, usize, usize)> {
@@ -257,13 +272,13 @@ export default function WeappShadowLazyStub() {
           }
         } catch (_) {}
         wx.request({
-          url: 'http://127.0.0.1:3721/activate?page=' + encodeURIComponent(route),
+          url: 'http://127.0.0.1:__WEAPP_SHADOW_PORT__/activate?page=' + encodeURIComponent(route),
           method: 'GET',
           success(res) {
             const baseSeq = (res && res.data && typeof res.data.base_seq === 'number') ? res.data.base_seq : 0;
             timer = setInterval(() => {
               wx.request({
-                url: 'http://127.0.0.1:3721/status',
+                url: 'http://127.0.0.1:__WEAPP_SHADOW_PORT__/status',
                 method: 'GET',
                 success(st) {
                   if (st && st.data && st.data.sync_seq > baseSeq) {
@@ -353,7 +368,8 @@ module.exports = function weappShadowLazyLoader(source) {
   const srcIdx = noExt.indexOf('/src/');
   if (srcIdx !== -1 && cfg.pageSet.has(noExt.slice(srcIdx))) {
     this.addDependency(cfgPath);
-    return STUB_CODE;
+    const port = process.env.WEAPP_SHADOW_LAZY_PORT || '3721';
+    return STUB_CODE.replace(/__WEAPP_SHADOW_PORT__/g, port);
   }
   return source;
 };
@@ -697,31 +713,42 @@ function patchWebpackConfig(cfg, webpackLib) {
   }
 
   const isDev = cfg.mode === 'development' || process.env.NODE_ENV === 'development';
-  let usedScopedSourceMap = false;
-  if (isDev && process.env.WEAPP_SHADOW_NO_SOURCEMAP === '1') {
-    cfg.devtool = false;
-  } else if (isDev && webpackLib && webpackLib.SourceMapDevToolPlugin && Array.isArray(cfg.plugins)) {
-    cfg.devtool = false;
-    cfg.plugins.push(
-      new webpackLib.SourceMapDevToolPlugin({
-        filename: '[file].map',
-        columns: false,
-        module: false,
-        exclude: [/(?:^|\/)(?:vendors|taro|runtime|common)\.js$/, /\.wxss$/, /\.css$/]
-      })
-    );
-    usedScopedSourceMap = true;
-  } else if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
-    cfg.devtool = 'cheap-source-map';
+  const tempOut = process.env.WEAPP_SHADOW_TEMP_OUT;
+  if (tempOut) {
+    cfg.output = Object.assign({}, cfg.output || {}, { path: tempOut });
+    cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
+      ignored: /(?:dist-shadow|\.weapp-shadow-temp|[\\/]dist[\\/]|[\\/]node_modules[\\/])/
+    });
   }
-  // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
-  cfg.performance = false;
-  if (isDev) {
+  const fastEnabled = process.env.WEAPP_SHADOW_FAST !== '0';
+  let usedScopedSourceMap = false;
+  if (fastEnabled) {
+    if (isDev && process.env.WEAPP_SHADOW_SOURCEMAP === '1' && webpackLib && webpackLib.SourceMapDevToolPlugin && Array.isArray(cfg.plugins)) {
+      cfg.devtool = false;
+      cfg.plugins.push(
+        new webpackLib.SourceMapDevToolPlugin({
+          filename: '[file].map',
+          columns: false,
+          module: false,
+          exclude: [/(?:^|\/)(?:vendors|taro|runtime|common)\.js$/, /\.wxss$/, /\.css$/]
+        })
+      );
+      usedScopedSourceMap = true;
+    } else if (isDev) {
+      // .map files are ignored by watcher and not synced to dist/, so skip generating them by default to save RAM & seal/emit time
+      cfg.devtool = false;
+    } else if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
+      cfg.devtool = 'cheap-source-map';
+    }
+    // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
+    cfg.performance = false;
+  }
+  if (isDev && fastEnabled) {
     const fs = require('fs');
     const crypto = require('crypto');
-    const projHash = crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
+    const projHash = process.env.WEAPP_SHADOW_PROJ_HASH || crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
     if (process.env.WEAPP_SHADOW_NO_CACHE === '1') {
-      cfg.cache = { type: 'memory', maxGenerations: Infinity };
+      cfg.cache = { type: 'memory', maxGenerations: 1 };
     } else {
       const cacheDir = path.join(os.homedir(), '.weapp-shadow', 'webpack-cache', projHash);
       const buildDeps = [];
@@ -732,8 +759,9 @@ function patchWebpackConfig(cfg, webpackLib) {
       cfg.cache = {
         type: 'filesystem',
         cacheDirectory: cacheDir,
-        version: 'ws-v4-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
+        version: 'ws-v5-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
         compression: false,
+        maxMemoryGenerations: 1,
         buildDependencies: buildDeps.length > 0 ? { config: buildDeps } : undefined
       };
       // Guard against Taro 3.x filesystem-cache bug that emits broken `="{{i.}}"` in base.wxml on 2nd run
@@ -763,8 +791,11 @@ function patchWebpackConfig(cfg, webpackLib) {
         });
       }
     }
+    cfg.snapshot = Object.assign({}, cfg.snapshot || {}, {
+      managedPaths: [/^(.+?[\\/]node_modules[\\/])/]
+    });
     cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
-      ignored: /(?:dist-shadow|[\\/]node_modules[\\/])/
+      ignored: /(?:dist-shadow|\.weapp-shadow-temp|[\\/]dist[\\/]|[\\/]node_modules[\\/])/
     });
     cfg.optimization = Object.assign({}, cfg.optimization || {}, {
       minimize: false,
@@ -774,9 +805,9 @@ function patchWebpackConfig(cfg, webpackLib) {
       removeEmptyChunks: false
     });
   }
-  const swcLoaderPath = resolveSwcLoader();
-  const threadLoaderPath = resolveThreadLoader();
-  if (cfg.module && Array.isArray(cfg.module.rules)) {
+  const swcLoaderPath = fastEnabled ? resolveSwcLoader() : null;
+  const threadLoaderPath = fastEnabled ? resolveThreadLoader() : null;
+  if (fastEnabled && cfg.module && Array.isArray(cfg.module.rules)) {
     const stats = { threaded: 0, postcssStripped: 0, linariaFast: 0, dedupedBabel: 0 };
     const count = replaceBabelWithSwc(cfg.module.rules, swcLoaderPath, threadLoaderPath, isDev, stats);
     if ((count > 0 || stats.postcssStripped > 0 || stats.linariaFast > 0) && !process.__weappShadowLogged) {
@@ -1453,13 +1484,11 @@ fn run_doctor() {
 async fn main() -> Result<()> {
     let mut args = Args::parse();
 
-    // When invoked as `ws <cmd...>`, enable all optimizations by default (-f -l -c -o)
-    let invoked_as_ws = std::env::args()
-        .next()
-        .and_then(|p| Path::new(&p).file_stem().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("ws")))
-        .unwrap_or(false);
+    // Enable all optimizations by default (-f -l -c -o) when no explicit mode flags are passed,
+    // regardless of whether invoked as `ws` or `weapp-shadow`.
     let is_doctor = args.rest.first().map(|s| s.as_str()) == Some("doctor");
-    if invoked_as_ws && !args.rest.is_empty() && !args.print_path_only && !is_doctor {
+    let has_explicit_mode_flags = args.fast || args.lazy || args.clean_ide_cache || args.open;
+    if !has_explicit_mode_flags && !args.rest.is_empty() && !args.print_path_only && !is_doctor {
         if !args.no_fast { args.fast = true; }
         if !args.no_lazy { args.lazy = true; }
         if !args.no_clean { args.clean_ide_cache = true; }
@@ -1473,22 +1502,22 @@ async fn main() -> Result<()> {
     }
 
     if args.reset {
+        let target_dir = if args.rest.len() == 1 && Path::new(&args.rest[0]).is_dir() {
+            std::fs::canonicalize(&args.rest[0]).unwrap_or_else(|_| PathBuf::from(&args.rest[0]))
+        } else {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .unwrap_or_default()
+        };
+        let ph = project_hash(&target_dir);
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let base = PathBuf::from(home).join(".weapp-shadow");
-            let _ = std::fs::remove_file(base.join("lazy-config.json"));
-            let _ = std::fs::remove_dir_all(base.join("webpack-cache"));
-            let _ = std::fs::remove_dir_all(base.join("base-wxml"));
-            if let Ok(entries) = std::fs::read_dir(&base) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if name.starts_with("lazy-") && name.ends_with(".json") {
-                            let _ = std::fs::remove_file(entry.path());
-                        }
-                    }
-                }
-            }
+            let _ = std::fs::remove_file(base.join(format!("lazy-{}.json", ph)));
+            let _ = std::fs::remove_dir_all(base.join("webpack-cache").join(&ph));
+            let _ = std::fs::remove_file(base.join("base-wxml").join(format!("{}.wxml", ph)));
         }
-        println!("  \x1b[92m✓\x1b[0m \x1b[32m已清空按需分包记忆与 Webpack 磁盘缓存 (~/.weapp-shadow/)\x1b[0m");
+        println!("  \x1b[92m✓\x1b[0m \x1b[32m已清空当前项目缓存与懒编译记忆 (hash={}, 不影响其他项目)\x1b[0m", ph);
         if args.rest.is_empty() && !args.clean_ide_cache {
             return Ok(());
         }
@@ -1525,20 +1554,34 @@ async fn main() -> Result<()> {
         };
 
     let project = Arc::new(MiniProgramProject::load(&project_path)?);
-    let shadow_dir = deterministic_shadow_dir(&project.project_dir)?;
+    let is_wrapper = wrapped_cmd.is_some();
+
+    // In wrapper mode: compiler emits to `.weapp-shadow-temp`, watcher mirrors deduplicated output to `./dist`
+    // so WeChat DevTools points to the standard project/dist with zero user config changes.
+    let (watch_source_dir, output_dir, ide_open_dir) = if is_wrapper {
+        let temp_dir = deterministic_temp_dir(&project.project_dir);
+        (temp_dir, project.miniprogram_dir.clone(), project.project_dir.clone())
+    } else {
+        let shadow_dir = deterministic_shadow_dir(&project.project_dir)?;
+        (project.miniprogram_dir.clone(), shadow_dir.clone(), shadow_dir)
+    };
 
     if args.print_path_only {
-        println!("{}", shadow_dir.display());
+        println!("{}", output_dir.display());
         return Ok(());
     }
 
-    let is_wrapper = wrapped_cmd.is_some();
-    let (shadow, stats) = ShadowSync::init(&project, &shadow_dir, args.reset)?;
+    if !watch_source_dir.exists() {
+        std::fs::create_dir_all(&watch_source_dir)?;
+    }
+
+    let (shadow, stats) = ShadowSync::init_with_source(&project, &watch_source_dir, &output_dir, args.reset)?;
+    let shadow = Arc::new(shadow);
     let shadow_name = shadow
         .shadow_root
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("dist-shadow")
+        .unwrap_or("dist")
         .to_string();
 
     let threads = std::thread::available_parallelism()
@@ -1569,23 +1612,25 @@ async fn main() -> Result<()> {
     }));
 
     if args.open && !is_wrapper {
-        open_in_wechat_devtools(&shadow.shadow_root);
-    }
-
-    if !project.miniprogram_dir.exists() {
-        std::fs::create_dir_all(&project.miniprogram_dir)?;
+        open_in_wechat_devtools(&ide_open_dir);
     }
 
     let mut watcher_cfg = WatcherConfig::default();
     watcher_cfg.debounce_ms = args.debounce_ms;
-    let watcher = WatcherHandle::start(Arc::clone(&project), watcher_cfg)?;
+    let watcher = WatcherHandle::start_on_dir(
+        Arc::clone(&project),
+        watch_source_dir.clone(),
+        Some(output_dir.clone()),
+        watcher_cfg,
+    )?;
     let mut rx = watcher.tx.subscribe();
     let open_after_first_build = args.open && is_wrapper;
 
     let dash_watch = Arc::clone(&dash);
+    let shadow_watch = Arc::clone(&shadow);
     let watch_task = tokio::spawn(async move {
         while let Ok(diff) = rx.recv().await {
-            let s = shadow.apply_batch(&diff);
+            let s = shadow_watch.apply_batch(&diff);
             let synced_total = s.copied_files + s.removed_files;
             if synced_total > 0 {
                 let mut st = dash_watch.lock();
@@ -1615,6 +1660,10 @@ async fn main() -> Result<()> {
             c
         };
 
+        let proj_hash = project_hash(&project.project_dir);
+        child_cmd.env("WEAPP_SHADOW_PROJ_HASH", &proj_hash);
+        child_cmd.env("WEAPP_SHADOW_TEMP_OUT", &watch_source_dir);
+        child_cmd.env("WEAPP_SHADOW_FAST", if args.fast { "1" } else { "0" });
         if args.fast || args.lazy {
             child_cmd.env("UV_THREADPOOL_SIZE", threads.to_string());
             child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
@@ -1631,25 +1680,27 @@ async fn main() -> Result<()> {
                         ));
                     }
                     child_cmd.env("WEAPP_SHADOW_LAZY_CFG", &cfg_path);
-                    spawn_lazy_activation_server(Arc::clone(&project), cfg_path, Arc::clone(&dash));
+                    if let Some(port) = spawn_lazy_activation_server(Arc::clone(&project), cfg_path, Arc::clone(&dash)).await {
+                        child_cmd.env("WEAPP_SHADOW_LAZY_PORT", port.to_string());
+                    }
                 }
                 child_cmd.env("WEAPP_SHADOW_LAZY", "1");
             }
-            if let Ok(hook_path) = ensure_turbo_hook_script() {
-                let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
-                let hook_str = hook_path.to_string_lossy().replace('\\', "/");
-                let require_flag = if hook_str.contains(' ') {
-                    format!("--require \"{}\"", hook_str)
-                } else {
-                    format!("--require {}", hook_str)
-                };
-                let new_opts = if existing.is_empty() {
-                    require_flag
-                } else {
-                    format!("{} {}", existing, require_flag)
-                };
-                child_cmd.env("NODE_OPTIONS", new_opts);
-            }
+        }
+        if let Ok(hook_path) = ensure_turbo_hook_script() {
+            let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            let hook_str = hook_path.to_string_lossy().replace('\\', "/");
+            let require_flag = if hook_str.contains(' ') {
+                format!("--require \"{}\"", hook_str)
+            } else {
+                format!("--require {}", hook_str)
+            };
+            let new_opts = if existing.is_empty() {
+                require_flag
+            } else {
+                format!("{} {}", existing, require_flag)
+            };
+            child_cmd.env("NODE_OPTIONS", new_opts);
         }
 
         let mut child = child_cmd
@@ -1661,7 +1712,8 @@ async fn main() -> Result<()> {
 
         if let Some(stdout) = child.stdout.take() {
             let d = Arc::clone(&dash);
-            let shadow_root_clone = shadow_dir.clone();
+            let shadow_stdout = Arc::clone(&shadow);
+            let shadow_root_clone = ide_open_dir.clone();
             let open_flag = open_after_first_build;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
@@ -1672,6 +1724,9 @@ async fn main() -> Result<()> {
                     }
                     let ready_hint = clean.contains("[weapp-shadow timing]")
                         || clean.contains("Compiled successfully");
+                    if ready_hint {
+                        let _ = shadow_stdout.sync_missing();
+                    }
                     let should_open = {
                         let mut st = d.lock();
                         if st.build_lines.len() >= 2000 {
@@ -1712,7 +1767,8 @@ async fn main() -> Result<()> {
         }
         if let Some(stderr) = child.stderr.take() {
             let d = Arc::clone(&dash);
-            let shadow_root_clone = shadow_dir.clone();
+            let shadow_stderr = Arc::clone(&shadow);
+            let shadow_root_clone = ide_open_dir.clone();
             let open_flag = open_after_first_build;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -1723,6 +1779,9 @@ async fn main() -> Result<()> {
                     }
                     let ready_hint = clean.contains("[weapp-shadow timing]")
                         || clean.contains("Compiled successfully");
+                    if ready_hint {
+                        let _ = shadow_stderr.sync_missing();
+                    }
                     let should_open = {
                         let mut st = d.lock();
                         if st.build_lines.len() >= 2000 {
@@ -1848,7 +1907,7 @@ async fn main() -> Result<()> {
                         }
                         KeyCode::Char('o') => {
                             st.ide_opened = true;
-                            let sr = shadow_dir.clone();
+                            let sr = ide_open_dir.clone();
                             std::thread::spawn(move || open_in_wechat_devtools(&sr));
                         }
                         _ => {}

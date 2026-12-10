@@ -109,7 +109,13 @@ fn deterministic_shadow_dir(canonical_project: &Path) -> Result<PathBuf> {
 }
 
 fn deterministic_temp_dir(canonical_project: &Path) -> PathBuf {
-    canonical_project.join(".weapp-shadow-temp")
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    PathBuf::from(home)
+        .join(".weapp-shadow")
+        .join("temp")
+        .join(project_hash(canonical_project))
 }
 
 fn project_hash(project_dir: &Path) -> String {
@@ -1515,6 +1521,7 @@ async fn main() -> Result<()> {
             let base = PathBuf::from(home).join(".weapp-shadow");
             let _ = std::fs::remove_file(base.join(format!("lazy-{}.json", ph)));
             let _ = std::fs::remove_dir_all(base.join("webpack-cache").join(&ph));
+            let _ = std::fs::remove_dir_all(base.join("temp").join(&ph));
             let _ = std::fs::remove_file(base.join("base-wxml").join(format!("{}.wxml", ph)));
         }
         println!("  \x1b[92m✓\x1b[0m \x1b[32m已清空当前项目缓存与懒编译记忆 (hash={}, 不影响其他项目)\x1b[0m", ph);

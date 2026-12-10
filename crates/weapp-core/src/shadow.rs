@@ -47,10 +47,7 @@ impl ShadowSync {
         fs::create_dir_all(&shadow_miniprogram_dir)
             .with_context(|| format!("Failed to create shadow dir {:?}", shadow_miniprogram_dir))?;
 
-        if is_in_place_dist {
-            // Auto-add temp build dir to parent .gitignore
-            ensure_parent_gitignore(&source_miniprogram_dir);
-        } else {
+        if !is_in_place_dist {
             // If parent directory is itself a git repo, auto-add shadow dir to its .gitignore
             ensure_parent_gitignore(&shadow_root);
 

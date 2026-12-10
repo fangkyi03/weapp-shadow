@@ -96,7 +96,16 @@ impl MiniProgramProject {
         let app_json_path = if miniprogram_dir.join("app.json").exists() {
             miniprogram_dir.join("app.json")
         } else {
-            project_dir.join(".weapp-shadow-temp").join("app.json")
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+            let key = project_dir.to_string_lossy();
+            let ph = blake3::hash(key.as_bytes()).to_hex().to_string();
+            PathBuf::from(home)
+                .join(".weapp-shadow")
+                .join("temp")
+                .join(&ph[..8])
+                .join("app.json")
         };
         let app_json: AppJson = if app_json_path.exists() {
             let content = fs::read_to_string(&app_json_path)

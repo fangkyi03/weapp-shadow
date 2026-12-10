@@ -217,6 +217,55 @@ fn resolve_build_command(rest: &[String]) -> Result<(String, Vec<String>)> {
     }
 }
 
+/// 把本次构建期间新写入的文件从 `src` 递归复制到 `dst`（保留目录结构）。
+/// 用于把 Taro 输出到临时目录外的 `static/` 图片回收进项目目录，同时避免带入其他构建的旧文件。
+fn copy_recent_files(
+    src: &Path,
+    dst: &Path,
+    since: std::time::SystemTime,
+) -> Result<usize> {
+    let since = since
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or(since);
+    let mut copied = 0usize;
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(src) else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let is_recent = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| t >= since)
+                .unwrap_or(false);
+            if !is_recent {
+                continue;
+            }
+            let target = dst.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&path, &target)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 /// `ws build`：全量打包所有分包（关闭懒编译），非交互执行并透传退出码，适合 CI。
 async fn run_full_build(args: &Args, program: String, cmd_args: Vec<String>) -> Result<i32> {
     let cwd = std::env::current_dir()?;
@@ -232,6 +281,7 @@ async fn run_full_build(args: &Args, program: String, cmd_args: Vec<String>) -> 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
     std::fs::create_dir_all(&temp_dir)?;
+    let build_started = std::time::SystemTime::now();
 
     apply_appid_arg(&project, args.appid.as_deref());
 
@@ -328,6 +378,26 @@ async fn run_full_build(args: &Args, program: String, cmd_args: Vec<String>) -> 
             final_stats.copied_files + final_stats.skipped_unchanged,
             output_dir.display()
         );
+        // Taro 生产构建把图片输出到「输出目录的上一级 / static/images」。输出被重定向到临时目录后，
+        // 图片实际落在 ~/.weapp-shadow/temp/static，需要回收进项目的 static/（CI 会从这里上传 OBS）。
+        if let Some(temp_parent) = temp_dir.parent() {
+            let src_static = temp_parent.join("static");
+            if src_static.is_dir() {
+                let dst_static = project.project_dir.join("static");
+                match copy_recent_files(&src_static, &dst_static, build_started) {
+                    Ok(n) if n > 0 => println!(
+                        "  \x1b[92m✓\x1b[0m 静态图片 {} 个已回收同步到 {}",
+                        n,
+                        dst_static.display()
+                    ),
+                    Ok(_) => {}
+                    Err(e) => println!(
+                        "  \x1b[93m!\x1b[0m 静态图片回收失败（不影响代码包）: {}",
+                        e
+                    ),
+                }
+            }
+        }
         Ok(0)
     } else {
         println!();
@@ -2190,4 +2260,34 @@ async fn main() -> Result<()> {
     watch_task.abort();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn test_copy_recent_files_filters_by_mtime() {
+        let root = std::env::temp_dir().join(format!("ws-copy-test-{}", std::process::id()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("images")).unwrap();
+        std::fs::write(src.join("images/a.png"), b"a").unwrap();
+        std::fs::write(src.join("b.txt"), b"b").unwrap();
+
+        let copied = copy_recent_files(&src, &dst, SystemTime::now()).unwrap();
+        assert_eq!(copied, 2);
+        assert!(dst.join("images/a.png").exists());
+        assert!(dst.join("b.txt").exists());
+
+        // since 在未来时不应复制任何文件
+        let dst2 = root.join("dst2");
+        let copied2 =
+            copy_recent_files(&src, &dst2, SystemTime::now() + Duration::from_secs(3600)).unwrap();
+        assert_eq!(copied2, 0);
+        assert!(!dst2.exists() || std::fs::read_dir(&dst2).unwrap().next().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

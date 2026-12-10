@@ -56,6 +56,7 @@ ws --help
 
 前往 [GitHub Releases](https://github.com/fangkyi03/weapp-shadow/releases) 下载对应平台压缩包：
 - **macOS (Apple Silicon / Intel)**：`weapp-shadow-macos-arm64.tar.gz` / `weapp-shadow-macos-x64.tar.gz`
+- **Linux (x64, glibc)**：`weapp-shadow-linux-x64.tar.gz`（适合 CI/服务端构建；Alpine/musl 或 arm64 Linux 请用源码编译）
 - **Windows (x64)**：`weapp-shadow-windows-x64.zip`
 
 ### 方式三：源码编译安装（需要 Rust 工具链）
@@ -104,7 +105,37 @@ weapp-shadow --no-lazy npm run dev
 weapp-shadow /path/to/your-miniprogram
 ```
 
-### 3. 常用工具命令
+### 3. 全量打包（CI / 发布）
+
+`ws build` 用于**一次性全量打包所有分包**：关闭按需分包懒编译（不会再生成占位壳页面），进入非交互模式直接透传构建日志，并把构建进程的退出码透传给 CI。
+
+```bash
+# 显式指定构建命令
+ws build npm run build:weapp
+
+# 不传命令时，自动读取 package.json 中的构建脚本
+# 查找顺序：build:weapp → build:mp-weixin → build:prod → build:production → build
+ws build
+
+# 想同时开启 Turbo 加速（SWC / 磁盘缓存），显式加上 -f（选项需写在 build 之前）
+ws -f build npm run build:weapp
+```
+
+行为说明：
+
+- **全部分包全量编译**：不会挂载懒编译 Loader，`WEAPP_SHADOW_LAZY` 强制为 `0`，即使 CI 环境残留该变量也不会打出占位页面。
+- **构建产物完整落盘**：构建结束后等待 Watcher 把最后一批产物镜像回 `dist/`，再对 `dist/` 做一次全量对齐（补齐并清理与本次构建不一致的旧文件），保证 `dist/` 与本次构建结果完全一致；其中 `project.config.json` / `project.private.config.json` 属于微信开发者工具的项目身份文件，永不会被清理。
+- **每次构建前清空项目临时目录**，避免上一次构建的残留产物混入本次打包结果。
+- **适合 CI**：不进入 TUI、不拉起微信开发者工具、不清理 IDE 缓存，构建失败时以子进程退出码退出（例如 Jenkins / GitHub Actions 直接失败）。
+
+GitHub Actions 示例：
+
+```yaml
+- name: Build mini program
+  run: npx weapp-shadow build npm run build:weapp
+```
+
+### 4. 常用工具命令
 
 ```bash
 # 仅清理微信开发者工具缓存与日志（保留登录态、项目列表与基础库）

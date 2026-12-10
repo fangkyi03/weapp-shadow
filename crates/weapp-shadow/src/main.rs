@@ -26,7 +26,8 @@ use weapp_core::{MiniProgramProject, ShadowSync, WatcherConfig, WatcherHandle};
 #[derive(Parser, Debug)]
 #[command(
     name = "weapp-shadow",
-    about = "WeApp Shadow — 微信开发者工具防卡顿镜像代理（支持独立监听或包装 taro build 命令）"
+    about = "WeApp Shadow — 微信开发者工具防卡顿镜像代理（支持独立监听或包装 taro build 命令）",
+    after_help = "常用子命令:\n  ws build [构建命令]   全量打包所有分包（关闭懒编译、非交互输出、透传构建退出码，适合 CI）\n  ws doctor             环境体检\n\n示例:\n  ws build npm run build:weapp\n  ws build              # 自动读取 package.json 中的 build:weapp / build:mp-weixin / build 脚本\n  ws -f build npm run build:weapp   # 选项需写在 build 之前，build 后的参数会原样传给构建命令"
 )]
 struct Args {
     /// 防抖合并窗口（毫秒）
@@ -81,7 +82,7 @@ struct Args {
     #[arg(short, long, default_value_t = false)]
     verbose: bool,
 
-    /// 项目路径（独立模式）或要包装执行的命令（如: taro build --type weapp --watch）
+    /// 项目路径（独立模式）或要包装执行的命令（如: taro build --type weapp --watch）；也支持子命令 build（全量打包所有分包，适合 CI）
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     rest: Vec<String>,
 }
@@ -126,6 +127,216 @@ fn project_hash(project_dir: &Path) -> String {
     let key = project_dir.to_string_lossy();
     let h = blake3::hash(key.as_bytes()).to_hex().to_string();
     h[..8].to_string()
+}
+
+/// 将 `--appid` 透传给输出目录：设置 WEAPP_SHADOW_APPID 并写入被 gitignore 的 project.private.config.json
+/// （绝不修改源码 project.config.json）
+fn apply_appid_arg(project: &MiniProgramProject, appid: Option<&str>) {
+    let Some(trimmed) = appid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    std::env::set_var("WEAPP_SHADOW_APPID", trimmed);
+    let priv_cfg = project.project_dir.join("project.private.config.json");
+    let mut json = if priv_cfg.exists() {
+        std::fs::read_to_string(&priv_cfg)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+        let _ = std::fs::write(&priv_cfg, pretty);
+    }
+}
+
+/// 将 turbo-hook（输出重定向到 temp 目录、SWC/缓存等加速）注入到 NODE_OPTIONS
+fn apply_node_hook_env(cmd: &mut tokio::process::Command) {
+    if let Ok(hook_path) = ensure_turbo_hook_script() {
+        let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        let hook_str = hook_path.to_string_lossy().replace('\\', "/");
+        let require_flag = if hook_str.contains(' ') {
+            format!("--require \"{}\"", hook_str)
+        } else {
+            format!("--require {}", hook_str)
+        };
+        let new_opts = if existing.is_empty() {
+            require_flag
+        } else {
+            format!("{} {}", existing, require_flag)
+        };
+        cmd.env("NODE_OPTIONS", new_opts);
+    }
+}
+
+/// 解析 `ws build` 要执行的构建命令：优先使用显式传入的命令，否则从 package.json 自动推断。
+fn resolve_build_command(rest: &[String]) -> Result<(String, Vec<String>)> {
+    if !rest.is_empty() {
+        return Ok((rest[0].clone(), rest[1..].to_vec()));
+    }
+
+    let cwd = std::env::current_dir()?;
+    let pkg_path = cwd.join("package.json");
+    if !pkg_path.exists() {
+        bail!(
+            "当前目录未找到 package.json，无法自动推断构建命令；请显式传入，例如: ws build npm run build:weapp"
+        );
+    }
+    let txt = std::fs::read_to_string(&pkg_path)
+        .with_context(|| format!("Failed to read {:?}", pkg_path))?;
+    let json: serde_json::Value = serde_json::from_str(&txt)
+        .with_context(|| format!("Failed to parse {:?}", pkg_path))?;
+    let scripts = json.get("scripts").and_then(|v| v.as_object());
+
+    // 小程序构建脚本的优先级：Taro → uni-app → 通用生产构建 → 通用 build
+    let candidates = [
+        "build:weapp",
+        "build:mp-weixin",
+        "build:prod",
+        "build:production",
+        "build",
+    ];
+    let picked = candidates.iter().find(|name| {
+        scripts
+            .map(|s| s.contains_key(**name))
+            .unwrap_or(false)
+    });
+
+    match picked {
+        Some(script) => {
+            let npm = if cfg!(target_os = "windows") { "npm.cmd" } else { "npm" };
+            println!("  \x1b[92m✓\x1b[0m 未指定构建命令，自动使用 package.json 脚本: {script}");
+            Ok((npm.to_string(), vec!["run".to_string(), (*script).to_string()]))
+        }
+        None => bail!(
+            "package.json 中未找到 build:weapp / build:mp-weixin / build 脚本；请显式传入构建命令，例如: ws build npm run build:weapp"
+        ),
+    }
+}
+
+/// `ws build`：全量打包所有分包（关闭懒编译），非交互执行并透传退出码，适合 CI。
+async fn run_full_build(args: &Args, program: String, cmd_args: Vec<String>) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let project = Arc::new(MiniProgramProject::load(&cwd)?);
+    let temp_dir = deterministic_temp_dir(&project.project_dir);
+    let output_dir = project.miniprogram_dir.clone();
+    // 输出目录等于项目根目录时，最终产物对齐会清理「不在构建产物中」的文件（可能误删源码），直接拒绝
+    if output_dir == project.project_dir {
+        bail!("project.config.json 未配置 miniprogramRoot（构建输出目录等于项目根目录），为避免误删源码已终止全量打包");
+    }
+    // 全量打包每次从干净的临时目录开始，避免上一次构建的残留产物混入本次打包结果
+    if temp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+    std::fs::create_dir_all(&temp_dir)?;
+
+    apply_appid_arg(&project, args.appid.as_deref());
+
+    let full_cmd = if cmd_args.is_empty() {
+        program.clone()
+    } else {
+        format!("{} {}", program, cmd_args.join(" "))
+    };
+    println!();
+    println!("⚡ WeApp Shadow 全量打包（编译所有分包）");
+    println!("  项目目录 : {}", project.project_dir.display());
+    println!("  构建产物 : {}  →  {}", temp_dir.display(), output_dir.display());
+    println!("  构建命令 : {}", full_cmd);
+    println!("  懒编译   : 关闭（全量编译所有分包）");
+    println!();
+
+    let (shadow, stats) =
+        ShadowSync::init_with_source(&project, &temp_dir, &output_dir, args.reset)?;
+    let shadow = Arc::new(shadow);
+    if stats.copied_files > 0 || stats.removed_files > 0 {
+        println!(
+            "  \x1b[92m✓\x1b[0m 构建前产物对齐: 同步 {} 个 / 清理 {} 个 / 跳过未变 {} 个",
+            stats.copied_files, stats.removed_files, stats.skipped_unchanged
+        );
+    }
+
+    let watcher_cfg = WatcherConfig {
+        debounce_ms: args.debounce_ms,
+        ..Default::default()
+    };
+    let watcher = WatcherHandle::start_on_dir(
+        Arc::clone(&project),
+        temp_dir.clone(),
+        Some(output_dir.clone()),
+        watcher_cfg,
+    )?;
+    let mut rx = watcher.tx.subscribe();
+    let shadow_watch = Arc::clone(&shadow);
+    let watch_task = tokio::spawn(async move {
+        while let Ok(diff) = rx.recv().await {
+            let _ = shadow_watch.apply_batch(&diff);
+        }
+    });
+
+    #[cfg(target_os = "windows")]
+    let mut child_cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(&program).args(&cmd_args);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut child_cmd = {
+        let mut c = tokio::process::Command::new(&program);
+        c.args(&cmd_args);
+        c
+    };
+
+    child_cmd.current_dir(&project.project_dir);
+    child_cmd.env("WEAPP_SHADOW_PROJ_HASH", project_hash(&project.project_dir));
+    child_cmd.env("WEAPP_SHADOW_TEMP_OUT", &temp_dir);
+    child_cmd.env("WEAPP_SHADOW_FAST", if args.fast { "1" } else { "0" });
+    // 显式关闭懒编译，避免 CI 机器继承到 WEAPP_SHADOW_LAZY=1 后打出占位壳
+    child_cmd.env("WEAPP_SHADOW_LAZY", "0");
+    if args.fast {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        child_cmd.env("UV_THREADPOOL_SIZE", threads.to_string());
+        child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
+    }
+    apply_node_hook_env(&mut child_cmd);
+
+    let mut child = child_cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("Failed to launch build command: {}", full_cmd))?;
+
+    let status = child.wait().await.context("构建进程执行失败")?;
+
+    // 等待 watcher 把最后一批产物镜像到输出目录，再做一次全量对齐（补齐事件丢失 / 快速连续写入）
+    let settle_ms = args.debounce_ms.saturating_add(400);
+    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+    watch_task.abort();
+    drop(watcher);
+
+    if status.success() {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (_, final_stats) = ShadowSync::init_with_source(&project, &temp_dir, &output_dir, false)?;
+        println!();
+        println!(
+            "  \x1b[92m✓\x1b[0m \x1b[32m全量打包完成：{} 个产物已输出到 {}\x1b[0m",
+            final_stats.copied_files + final_stats.skipped_unchanged,
+            output_dir.display()
+        );
+        Ok(0)
+    } else {
+        println!();
+        println!(
+            "  \x1b[91m✗\x1b[0m 构建失败（退出码 {:?}），已跳过最终产物对齐",
+            status.code()
+        );
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 async fn spawn_lazy_activation_server(
@@ -1497,12 +1708,23 @@ async fn main() -> Result<()> {
     // Enable all optimizations by default (-f -l -c -o) when no explicit mode flags are passed,
     // regardless of whether invoked as `ws` or `weapp-shadow`.
     let is_doctor = args.rest.first().map(|s| s.as_str()) == Some("doctor");
-    let has_explicit_mode_flags = args.fast || args.lazy || args.clean_ide_cache || args.open;
-    if !has_explicit_mode_flags && !args.rest.is_empty() && !args.print_path_only && !is_doctor {
-        if !args.no_fast { args.fast = true; }
-        if !args.no_lazy { args.lazy = true; }
-        if !args.no_clean { args.clean_ide_cache = true; }
-        if !args.no_open { args.open = true; }
+    // `ws build` 子命令；若当前目录恰好存在名为 build 的目录且只传了这一个参数，则按项目路径处理（同名目录请用 ./build）
+    let is_build = args.rest.first().map(|s| s.as_str()) == Some("build")
+        && !args.print_path_only
+        && (args.rest.len() > 1 || !Path::new(&args.rest[0]).is_dir());
+    if is_build {
+        // 全量打包模式：关闭懒编译与 IDE 相关行为，保持与 CI 一致的纯构建输出
+        args.lazy = false;
+        args.open = false;
+        args.clean_ide_cache = false;
+    } else {
+        let has_explicit_mode_flags = args.fast || args.lazy || args.clean_ide_cache || args.open;
+        if !has_explicit_mode_flags && !args.rest.is_empty() && !args.print_path_only && !is_doctor {
+            if !args.no_fast { args.fast = true; }
+            if !args.no_lazy { args.lazy = true; }
+            if !args.no_clean { args.clean_ide_cache = true; }
+            if !args.no_open { args.open = true; }
+        }
     }
 
     if args.verbose {
@@ -1554,6 +1776,15 @@ async fn main() -> Result<()> {
         bail!("请传入项目路径或要执行的构建命令（或使用 -c 清理缓存 / doctor 环境体检）");
     }
 
+    if is_build {
+        let (program, cmd_args) = resolve_build_command(&args.rest[1..])?;
+        let code = run_full_build(&args, program, cmd_args).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let (project_path, wrapped_cmd): (PathBuf, Option<(String, Vec<String>)>) =
         if args.rest.len() == 1 && Path::new(&args.rest[0]).is_dir() {
             (PathBuf::from(&args.rest[0]), None)
@@ -1587,27 +1818,7 @@ async fn main() -> Result<()> {
     }
 
     // 如果命令行传入了 --appid，透传给 dist/dist-shadow 覆盖，并写入被 gitignore 的 project.private.config.json（绝不改源码 project.config.json）
-    if let Some(ref appid) = args.appid {
-        let trimmed = appid.trim();
-        if !trimmed.is_empty() {
-            std::env::set_var("WEAPP_SHADOW_APPID", trimmed);
-            let priv_cfg = project.project_dir.join("project.private.config.json");
-            let mut json = if priv_cfg.exists() {
-                std::fs::read_to_string(&priv_cfg)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .unwrap_or_else(|| serde_json::json!({}))
-            } else {
-                serde_json::json!({})
-            };
-            if let Some(obj) = json.as_object_mut() {
-                obj.insert("appid".to_string(), serde_json::Value::String(trimmed.to_string()));
-            }
-            if let Ok(pretty) = serde_json::to_string_pretty(&json) {
-                let _ = std::fs::write(&priv_cfg, pretty);
-            }
-        }
-    }
+    apply_appid_arg(&project, args.appid.as_deref());
 
     let (shadow, stats) = ShadowSync::init_with_source(&project, &watch_source_dir, &output_dir, args.reset)?;
     let shadow = Arc::new(shadow);
@@ -1721,21 +1932,7 @@ async fn main() -> Result<()> {
                 child_cmd.env("WEAPP_SHADOW_LAZY", "1");
             }
         }
-        if let Ok(hook_path) = ensure_turbo_hook_script() {
-            let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
-            let hook_str = hook_path.to_string_lossy().replace('\\', "/");
-            let require_flag = if hook_str.contains(' ') {
-                format!("--require \"{}\"", hook_str)
-            } else {
-                format!("--require {}", hook_str)
-            };
-            let new_opts = if existing.is_empty() {
-                require_flag
-            } else {
-                format!("{} {}", existing, require_flag)
-            };
-            child_cmd.env("NODE_OPTIONS", new_opts);
-        }
+        apply_node_hook_env(&mut child_cmd);
 
         let mut child = child_cmd
             .stdin(Stdio::null())

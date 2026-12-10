@@ -109,6 +109,9 @@ ws -r
 
 # 环境体检
 ws doctor
+
+# 全量打包所有分包（关闭懒编译、非交互、透传退出码，适合 CI）
+ws build npm run build:weapp
 ```
 
 ---

@@ -18,7 +18,8 @@ const targetBin = path.join(targetDir, binName);
 const ASSET_MAP = {
   'darwin-arm64': 'weapp-shadow-macos-arm64.tar.gz',
   'darwin-x64': 'weapp-shadow-macos-x64.tar.gz',
-  'win32-x64': 'weapp-shadow-windows-x64.zip'
+  'win32-x64': 'weapp-shadow-windows-x64.zip',
+  'linux-x64': 'weapp-shadow-linux-x64.tar.gz'
 };
 
 if (process.argv.includes('--stage-local')) {

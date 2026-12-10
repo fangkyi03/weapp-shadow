@@ -135,6 +135,8 @@ impl ShadowSync {
 
         // Prune stale orphan files in shadow_miniprogram_dir that no longer exist in source dir
         // (skip pruning when source dir is initially empty so existing dist/ stays usable until first build)
+        // 注意：project.config.json / project.private.config.json 属于项目身份元数据（微信开发者工具据此识别项目），
+        // 它们不是构建产物，全量对齐时绝不能删除，否则 IDE 会报「项目身份已改变」。
         let mut removed_files = 0usize;
         if !valid_rel_paths.is_empty() {
             for entry in WalkDir::new(&shadow_miniprogram_dir)
@@ -146,7 +148,10 @@ impl ShadowSync {
                     continue;
                 }
                 if let Ok(rel) = path.strip_prefix(&shadow_miniprogram_dir) {
-                    if !valid_rel_paths.contains(rel) && fs::remove_file(path).is_ok() {
+                    if !valid_rel_paths.contains(rel)
+                        && !is_preserved_project_meta(rel)
+                        && fs::remove_file(path).is_ok()
+                    {
                         removed_files += 1;
                     }
                 }
@@ -329,6 +334,14 @@ fn ensure_optimized_private_config(shadow_root: &Path) {
     }
 }
 
+/// 项目身份元数据文件（微信开发者工具据此识别项目），全量对齐时永不删除
+fn is_preserved_project_meta(rel: &Path) -> bool {
+    matches!(
+        rel.to_string_lossy().as_ref(),
+        "project.config.json" | "project.private.config.json"
+    )
+}
+
 fn ensure_parent_gitignore(shadow_root: &Path) {
     let Some(parent) = shadow_root.parent() else {
         return;
@@ -399,4 +412,48 @@ fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool> {
     }
     sync_file_fast(src, dst)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_full_alignment_preserves_project_identity_files() {
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path();
+        let dist = project_dir.join("dist");
+        let temp_src = project_dir.join("temp-out");
+        fs::create_dir_all(&dist).unwrap();
+        fs::create_dir_all(&temp_src).unwrap();
+        fs::write(
+            project_dir.join("project.config.json"),
+            r#"{"miniprogramRoot":"dist/"}"#,
+        )
+        .unwrap();
+
+        // 本次构建产物
+        fs::write(temp_src.join("app.json"), "{}").unwrap();
+        fs::write(temp_src.join("app.js"), "App({})").unwrap();
+        // dist 中已有的内容：一个旧产物 + 两个项目身份文件
+        fs::write(dist.join("app.json"), "{}").unwrap();
+        fs::write(dist.join("stale.js"), "old").unwrap();
+        fs::write(
+            dist.join("project.config.json"),
+            r#"{"appid":"wxdev","miniprogramRoot":"./"}"#,
+        )
+        .unwrap();
+        fs::write(dist.join("project.private.config.json"), r#"{"appid":"wxdev"}"#).unwrap();
+
+        let project = MiniProgramProject::load(project_dir).unwrap();
+        let (_sync, stats) = ShadowSync::init_with_source(&project, &temp_src, &dist, false).unwrap();
+
+        assert!(stats.copied_files >= 1);
+        assert_eq!(stats.removed_files, 1, "只应清理旧产物 stale.js");
+        assert!(!dist.join("stale.js").exists());
+        assert!(dist.join("app.js").exists());
+        assert!(dist.join("project.config.json").exists(), "项目身份文件不能被清理");
+        assert!(dist.join("project.private.config.json").exists(), "项目身份文件不能被清理");
+    }
 }

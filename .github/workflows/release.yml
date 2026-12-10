@@ -29,6 +29,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: weapp-shadow-windows-x64.zip
             bin: weapp-shadow.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: weapp-shadow-linux-x64.tar.gz
+            bin: weapp-shadow
 
     steps:
       - uses: actions/checkout@v4

@@ -1,7 +1,7 @@
 {
   "name": "weapp-shadow",
-  "version": "0.4.14",
-  "description": "WeApp Shadow — 微信开发者工具防卡顿镜像代理与按需编译加速 CLI（支持 macOS & Windows）",
+  "version": "0.5.0",
+  "description": "WeApp Shadow — 微信开发者工具防卡顿镜像代理与按需编译加速 CLI（支持 macOS、Windows 和 Linux CLI/CI）",
   "license": "MIT",
   "author": "WeApp Shadow",
   "keywords": [
@@ -40,7 +40,8 @@
   },
   "os": [
     "darwin",
-    "win32"
+    "win32",
+    "linux"
   ],
   "cpu": [
     "arm64",

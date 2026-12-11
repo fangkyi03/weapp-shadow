@@ -1072,6 +1072,36 @@ function patchWebpackConfig(cfg, webpackLib) {
     }
     // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
     cfg.performance = false;
+    // Memoize custom splitChunks cacheGroup.test functions per (chunkGraph, module) to speed up sealing
+    if (cfg.optimization && cfg.optimization.splitChunks && cfg.optimization.splitChunks.cacheGroups) {
+      const cgs = cfg.optimization.splitChunks.cacheGroups;
+      for (const key of Object.keys(cgs)) {
+        const cg = cgs[key];
+        if (cg && typeof cg.test === 'function' && !cg.test.__weappShadowMemo) {
+          const origTest = cg.test;
+          const graphCache = new WeakMap();
+          const wrappedTest = function (mod, ctx) {
+            const cgObj = ctx && ctx.chunkGraph;
+            if (!cgObj || !mod || typeof mod !== 'object') {
+              return origTest.call(this, mod, ctx);
+            }
+            let modMap = graphCache.get(cgObj);
+            if (!modMap) {
+              modMap = new WeakMap();
+              graphCache.set(cgObj, modMap);
+            }
+            if (modMap.has(mod)) {
+              return modMap.get(mod);
+            }
+            const res = origTest.call(this, mod, ctx);
+            modMap.set(mod, res);
+            return res;
+          };
+          wrappedTest.__weappShadowMemo = true;
+          cg.test = wrappedTest;
+        }
+      }
+    }
   }
   // Enable Webpack 5 filesystem cache by default in both dev and `ws -f build` (opt-out via WEAPP_SHADOW_NO_CACHE=1).
   // In prod/CI builds, store cache under node_modules/.cache/weapp-shadow so Jenkins/Docker mounted workspaces persist it automatically!

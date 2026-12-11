@@ -821,7 +821,7 @@ function resolveThreadLoader() {
   }
 }
 
-function makeThreadUse(threadLoaderPath) {
+function makeThreadUse(threadLoaderPath, isDev) {
   const cpus = os.cpus().length || 4;
   const isWin = process.platform === 'win32';
   const workers = isWin
@@ -832,7 +832,7 @@ function makeThreadUse(threadLoaderPath) {
     options: {
       workers,
       workerParallelJobs: 50,
-      poolTimeout: Infinity
+      poolTimeout: isDev ? Infinity : 2000
     }
   };
 }
@@ -918,11 +918,11 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
         cacheDirectory: true,
         cacheCompression: false
       });
-      if (isDev && threadLoaderPath) {
+      if ((isDev || process.platform === 'linux') && threadLoaderPath) {
         const babelEntry = { loader: rule.loader, options: rule.options };
         delete rule.loader;
         delete rule.options;
-        rule.use = [makeThreadUse(threadLoaderPath), babelEntry];
+        rule.use = [makeThreadUse(threadLoaderPath, isDev), babelEntry];
         stats.threaded++;
       }
       patched++;
@@ -947,8 +947,8 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
           if (babelIdx === -1) babelIdx = i;
           patched++;
         }
-        // Fast-skip @linaria/webpack5-loader for files that don't mention 'linaria'
-        if (isDev && loaderName && String(loaderName).includes('linaria')) {
+        // Fast-skip @linaria/webpack5-loader for files that don't mention 'linaria' (safe in both dev & prod builds)
+        if (loaderName && String(loaderName).includes('linaria')) {
           const fastLinariaPath = path.join(os.homedir(), '.weapp-shadow', 'linaria-fast-loader.cjs');
           try {
             global.__weappShadowRealLinariaLoader = require.resolve(String(loaderName), { paths: [process.cwd()] });
@@ -959,7 +959,9 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
             rule.use[i] = { loader: fastLinariaPath, options: { sourceMap: false } };
           } else if (u && typeof u === 'object') {
             u.loader = fastLinariaPath;
-            u.options = Object.assign({}, u.options || {}, { sourceMap: false });
+            if (isDev) {
+              u.options = Object.assign({}, u.options || {}, { sourceMap: false });
+            }
           }
           stats.linariaFast++;
         }
@@ -976,7 +978,7 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
       }
       // Keep esbuild-loader + babel-loader intact (babel.config.js may contain required plugins like babel-plugin-import/decorators)
       // Attach thread-loader right before babel-loader ONLY if no linaria loader comes after it
-      if (isDev && hasBabel && !hasThread && threadLoaderPath && babelIdx >= 0) {
+      if ((isDev || process.platform === 'linux') && hasBabel && !hasThread && threadLoaderPath && babelIdx >= 0) {
         let hasLinariaAfter = false;
         for (let j = babelIdx + 1; j < rule.use.length; j++) {
           const u = rule.use[j];
@@ -987,7 +989,7 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
           }
         }
         if (!hasLinariaAfter) {
-          rule.use.splice(babelIdx, 0, makeThreadUse(threadLoaderPath));
+          rule.use.splice(babelIdx, 0, makeThreadUse(threadLoaderPath, isDev));
           stats.threaded++;
         }
       }
@@ -1013,8 +1015,8 @@ function replaceBabelWithSwc(rules, swcLoaderPath, threadLoaderPath, isDev, stat
     } else if (rule.use && typeof rule.use === 'object') {
       if (typeof rule.use.loader === 'string' && rule.use.loader.includes('babel-loader')) {
         const babelEntry = enableBabelCache(rule.use);
-        if (isDev && threadLoaderPath) {
-          rule.use = [makeThreadUse(threadLoaderPath), babelEntry];
+        if ((isDev || process.platform === 'linux') && threadLoaderPath) {
+          rule.use = [makeThreadUse(threadLoaderPath, isDev), babelEntry];
           stats.threaded++;
         } else {
           rule.use = babelEntry;
@@ -1071,33 +1073,35 @@ function patchWebpackConfig(cfg, webpackLib) {
     // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
     cfg.performance = false;
   }
-  // 生产构建可通过 WEAPP_SHADOW_BUILD_CACHE=1 打开 Webpack 持久化缓存；
-  // 配合把 ~/.weapp-shadow 挂载到宿主机，可在多次 CI 构建之间复用模块编译结果。
-  const buildCacheEnabled = process.env.WEAPP_SHADOW_BUILD_CACHE === '1';
-  if (fastEnabled && (isDev || buildCacheEnabled)) {
+  // Enable Webpack 5 filesystem cache by default in both dev and `ws -f build` (opt-out via WEAPP_SHADOW_NO_CACHE=1).
+  // In prod/CI builds, store cache under node_modules/.cache/weapp-shadow so Jenkins/Docker mounted workspaces persist it automatically!
+  if (fastEnabled) {
     const fs = require('fs');
     const crypto = require('crypto');
     const projHash = process.env.WEAPP_SHADOW_PROJ_HASH || crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
     if (process.env.WEAPP_SHADOW_NO_CACHE === '1') {
       cfg.cache = { type: 'memory', maxGenerations: 1 };
     } else {
-      const cacheDir = path.join(os.homedir(), '.weapp-shadow', 'webpack-cache', projHash);
+      const cacheRoot = isDev
+        ? path.join(os.homedir(), '.weapp-shadow')
+        : path.join(process.cwd(), 'node_modules', '.cache', 'weapp-shadow');
+      const cacheDir = path.join(cacheRoot, 'webpack-cache', projHash);
       const buildDeps = [];
-      for (const rel of ['package.json', 'config/index.js', 'config/dev.js', 'src/app.config.js', 'src/app.config.ts']) {
+      for (const rel of ['package.json', 'config/index.js', 'config/dev.js', 'config/prod.js', 'src/app.config.js', 'src/app.config.ts']) {
         const p = path.join(process.cwd(), rel);
         if (fs.existsSync(p)) buildDeps.push(p);
       }
       cfg.cache = {
         type: 'filesystem',
         cacheDirectory: cacheDir,
-        version: 'ws-v6-' + (isDev ? 'dev' : 'prod') + '-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
+        version: 'ws-v7-' + (isDev ? 'dev' : 'prod') + '-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
         compression: false,
         maxMemoryGenerations: 1,
         buildDependencies: buildDeps.length > 0 ? { config: buildDeps } : undefined
       };
       // Guard against Taro 3.x filesystem-cache bug that emits broken `="{{i.}}"` in base.wxml on 2nd run
       if (Array.isArray(cfg.plugins)) {
-        const backupDir = path.join(os.homedir(), '.weapp-shadow', 'base-wxml');
+        const backupDir = path.join(cacheRoot, 'base-wxml');
         const backupFile = path.join(backupDir, projHash + '.wxml');
         cfg.plugins.push({
           apply(compiler) {

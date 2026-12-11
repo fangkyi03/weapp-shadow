@@ -154,9 +154,21 @@ fn apply_appid_arg(project: &MiniProgramProject, appid: Option<&str>) {
 }
 
 /// 将 turbo-hook（输出重定向到 temp 目录、SWC/缓存等加速）注入到 NODE_OPTIONS
-fn apply_node_hook_env(cmd: &mut tokio::process::Command) {
+fn apply_node_hook_env(cmd: &mut tokio::process::Command, extra_flags: Option<&str>) {
     if let Ok(hook_path) = ensure_turbo_hook_script() {
-        let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        let mut existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        if let Some(flag) = extra_flags {
+            let already = existing
+                .split_whitespace()
+                .any(|part| part.trim_matches('"') == flag);
+            if !already {
+                existing = if existing.is_empty() {
+                    flag.to_string()
+                } else {
+                    format!("{} {}", existing, flag)
+                };
+            }
+        }
         let hook_str = hook_path.to_string_lossy().replace('\\', "/");
         let require_flag = if hook_str.contains(' ') {
             format!("--require \"{}\"", hook_str)
@@ -170,6 +182,27 @@ fn apply_node_hook_env(cmd: &mut tokio::process::Command) {
         };
         cmd.env("NODE_OPTIONS", new_opts);
     }
+}
+
+/// Node 17+ 默认使用 OpenSSL 3，启用 Webpack 持久化缓存后 babel-loader / webpack 的 md4 会报
+/// `digital envelope routines::unsupported`，需要 `--openssl-legacy-provider`。
+fn node_legacy_openssl_flag(fast: bool) -> Option<String> {
+    if !fast {
+        return None;
+    }
+    let out = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let version = String::from_utf8_lossy(&out.stdout);
+    let major: u32 = version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    (major >= 17).then(|| "--openssl-legacy-provider".to_string())
 }
 
 /// 解析 `ws build` 要执行的构建命令：优先使用显式传入的命令，否则从 package.json 自动推断。
@@ -352,7 +385,10 @@ async fn run_full_build(args: &Args, program: String, cmd_args: Vec<String>) -> 
         child_cmd.env("UV_THREADPOOL_SIZE", threads.to_string());
         child_cmd.env("RAYON_NUM_THREADS", threads.to_string());
     }
-    apply_node_hook_env(&mut child_cmd);
+    let build_cache_on =
+        std::env::var("WEAPP_SHADOW_BUILD_CACHE").ok().as_deref() == Some("1");
+    let legacy_flag = node_legacy_openssl_flag(args.fast && build_cache_on);
+    apply_node_hook_env(&mut child_cmd, legacy_flag.as_deref());
 
     let mut child = child_cmd
         .stdin(Stdio::inherit())
@@ -1028,13 +1064,17 @@ function patchWebpackConfig(cfg, webpackLib) {
     } else if (isDev) {
       // .map files are ignored by watcher and not synced to dist/, so skip generating them by default to save RAM & seal/emit time
       cfg.devtool = false;
-    } else if (!cfg.devtool || cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
+    } else if (cfg.devtool === 'source-map' || cfg.devtool === 'cheap-module-source-map') {
+      // 生产构建默认不生成 sourcemap；只有构建方显式配置了 source-map 时才降级为 cheap-source-map
       cfg.devtool = 'cheap-source-map';
     }
     // Skip slow dev-only sealing/emit passes (SizeLimitsPlugin, FlagDependencyUsagePlugin)
     cfg.performance = false;
   }
-  if (isDev && fastEnabled) {
+  // 生产构建可通过 WEAPP_SHADOW_BUILD_CACHE=1 打开 Webpack 持久化缓存；
+  // 配合把 ~/.weapp-shadow 挂载到宿主机，可在多次 CI 构建之间复用模块编译结果。
+  const buildCacheEnabled = process.env.WEAPP_SHADOW_BUILD_CACHE === '1';
+  if (fastEnabled && (isDev || buildCacheEnabled)) {
     const fs = require('fs');
     const crypto = require('crypto');
     const projHash = process.env.WEAPP_SHADOW_PROJ_HASH || crypto.createHash('md5').update(process.cwd()).digest('hex').slice(0, 8);
@@ -1050,7 +1090,7 @@ function patchWebpackConfig(cfg, webpackLib) {
       cfg.cache = {
         type: 'filesystem',
         cacheDirectory: cacheDir,
-        version: 'ws-v5-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
+        version: 'ws-v6-' + (isDev ? 'dev' : 'prod') + '-' + (process.env.WEAPP_SHADOW_LAZY === '1' ? 'lazy' : 'full'),
         compression: false,
         maxMemoryGenerations: 1,
         buildDependencies: buildDeps.length > 0 ? { config: buildDeps } : undefined
@@ -1088,13 +1128,16 @@ function patchWebpackConfig(cfg, webpackLib) {
     cfg.watchOptions = Object.assign({}, cfg.watchOptions || {}, {
       ignored: /(?:dist-shadow|\.weapp-shadow-temp|[\\/]dist[\\/]|[\\/]node_modules[\\/])/
     });
-    cfg.optimization = Object.assign({}, cfg.optimization || {}, {
-      minimize: false,
-      usedExports: false,
-      sideEffects: false,
-      removeAvailableModules: false,
-      removeEmptyChunks: false
-    });
+    // 这些优化只适用于开发态；生产构建必须保留 Taro 的压缩与 Tree Shaking 配置
+    if (isDev) {
+      cfg.optimization = Object.assign({}, cfg.optimization || {}, {
+        minimize: false,
+        usedExports: false,
+        sideEffects: false,
+        removeAvailableModules: false,
+        removeEmptyChunks: false
+      });
+    }
   }
   const swcLoaderPath = fastEnabled ? resolveSwcLoader() : null;
   const threadLoaderPath = fastEnabled ? resolveThreadLoader() : null;
@@ -2002,7 +2045,10 @@ async fn main() -> Result<()> {
                 child_cmd.env("WEAPP_SHADOW_LAZY", "1");
             }
         }
-        apply_node_hook_env(&mut child_cmd);
+        // Fast 模式会启用 Webpack 磁盘缓存，Node 17+ 需要 legacy OpenSSL provider 才能使用 md4
+        let dev_cache_on = std::env::var("WEAPP_SHADOW_NO_CACHE").ok().as_deref() != Some("1");
+        let legacy_flag = node_legacy_openssl_flag(args.fast && dev_cache_on);
+        apply_node_hook_env(&mut child_cmd, legacy_flag.as_deref());
 
         let mut child = child_cmd
             .stdin(Stdio::null())

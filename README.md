@@ -128,6 +128,19 @@ ws -f build npm run build:weapp
 - **每次构建前清空项目临时目录**，避免上一次构建的残留产物混入本次打包结果。
 - **适合 CI**：不进入 TUI、不拉起微信开发者工具、不清理 IDE 缓存，构建失败时以子进程退出码退出（例如 Jenkins / GitHub Actions 直接失败）。
 
+#### CI 持久化缓存（可选，显著加速重复构建）
+
+生产构建可通过 `WEAPP_SHADOW_BUILD_CACHE=1` 开启 Webpack 文件系统缓存（需配合 `-f`）。把 `~/.weapp-shadow` 挂载到宿主机即可在多次 CI 构建之间复用：
+
+```bash
+# 第一次（冷缓存）
+WEAPP_SHADOW_BUILD_CACHE=1 ws -f build npm run build:weapp
+# 第二次（热缓存，实测大幅缩短 build 阶段）
+WEAPP_SHADOW_BUILD_CACHE=1 ws -f build npm run build:weapp
+```
+
+缓存目录：`~/.weapp-shadow/webpack-cache/<项目hash>`，按 dev/prod 与 lazy/full 分版本，互不污染。Node 17+ 下工具会自动补 `--openssl-legacy-provider`，无需手工设置。
+
 GitHub Actions 示例：
 
 ```yaml
